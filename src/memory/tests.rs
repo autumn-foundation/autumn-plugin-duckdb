@@ -84,9 +84,13 @@ fn duckdb_refuses_text_with_no_unit() {
 }
 
 #[test]
-fn a_value_above_u64_gives_none() {
+fn a_value_that_does_not_fit_gives_none() {
+    assert_eq!(parse("16777215 TiB"), Some(16_777_215 << 40));
+    assert_eq!(parse("16777216 TiB"), None);
     assert_eq!(parse("99999999999999 TiB"), None);
     assert_eq!(parse(&format!("{}0 B", u64::MAX)), None);
+    // The f64 product of `u64::MAX` rounds up to 2^64.
+    assert_eq!(parse(&format!("{} B", u64::MAX)), None);
 }
 
 /// Returns `true` if DuckDB accepts `text` as `memory_limit`.

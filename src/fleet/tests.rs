@@ -410,6 +410,26 @@ fn the_config_refuses_bad_values() {
             "ship_mode",
         ),
         (
+            "mode = \"tenant\"\nroot = \"r\"\nship_mode = \"generations\"\nship_every_secs = 86401",
+            "ship_every_secs",
+        ),
+        (
+            "mode = \"tenant\"\nroot = \"r\"\nrebuild_timeout_secs = 0",
+            "rebuild_timeout_secs",
+        ),
+        (
+            "mode = \"tenant\"\nroot = \"r\"\nrebuild_timeout_secs = 86401",
+            "rebuild_timeout_secs",
+        ),
+        (
+            "mode = \"tenant\"\nroot = \"r\"\nrebuild_timeout_secs = \"x\"",
+            "rebuild_timeout_secs",
+        ),
+        (
+            "mode = \"tenant\"\nroot = \"r\"\n[engine]\nmemory_limit = \"0.4B\"",
+            "resident_bytes",
+        ),
+        (
             "mode = \"tenant\"\nroot = \"r\"\nship_mode = 1",
             "ship_mode",
         ),
@@ -668,6 +688,13 @@ fn the_engine_table_keeps_the_defaults_that_it_does_not_set() {
     )
     .unwrap();
     assert_eq!(own.fleet.path.as_deref(), Some("{tenant}.db"));
+    let timed = DuckDbFleetConfig::from_table(
+        "duckdb_fleet",
+        table("mode = \"tenant\"\nroot = \"r\"\nrebuild_timeout_secs = 9"),
+    )
+    .unwrap();
+    assert_eq!(timed.rebuild_timeout, Duration::from_secs(9));
+    assert!(format!("{:?}", timed.engine()).contains("rebuild_timeout: 9s"));
     assert_eq!(own.ship_every, None);
     assert_eq!(own.resident_bytes, Some(7));
 }
@@ -810,21 +837,182 @@ async fn a_missing_file_is_rebuilt_from_the_source() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_failed_rebuild_refuses_the_open_and_removes_the_file() {
+async fn a_failed_rebuild_refuses_the_open_and_the_next_open_tries_again() {
+    let scratch = tempfile::tempdir().unwrap();
+    let runs = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&runs);
+    let root = scratch.path().join("f");
+    let fleet_root = root.clone();
+    let engine = DuckDbEngine::new(DuckDbConfig::default()).on_rebuild(move |key, _| {
+        let run = seen.fetch_add(1, Ordering::SeqCst);
+        let fleet = DatabaseFleet::with_engine(
+            &fleet_config(&fleet_root),
+            DuckDbEngine::new(DuckDbConfig::default()),
+        )
+        .unwrap();
+        // The build fills a staging file. The path has no file yet.
+        let at_path = fleet.path_of(&key).exists();
+        async move {
+            assert!(!at_path, "a partial file is at the path");
+            if run == 0 {
+                Err(DuckDbError::Cancelled)
+            } else {
+                Ok(())
+            }
+        }
+    });
+    let fleet = DatabaseFleet::with_engine(&fleet_config(&root), engine).unwrap();
+    let key = key(&fleet, "acme");
+    let err = fleet.open(&key).await.unwrap_err();
+    assert!(
+        matches!(&err, FleetError::Unavailable { detail, .. } if detail.contains("rebuild hook")),
+        "{err}"
+    );
+    let path = fleet.path_of(&key);
+    assert!(!path.exists());
+    assert!(!staging_of(&path).exists());
+    let db = fleet.open(&key).await.unwrap();
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+    assert!(path.is_file() && !staging_of(&path).exists());
+    drop(db);
+    fleet.close_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebuild_hook_error_shows_the_class_only() {
+    let scratch = tempfile::tempdir().unwrap();
+    let engine = DuckDbEngine::new(DuckDbConfig::default()).on_rebuild(|_, _| async {
+        Err(DuckDbError::Database {
+            class: "Constraint".to_owned(),
+            detail: "secret-123".to_owned(),
+        })
+    });
+    let fleet =
+        DatabaseFleet::with_engine(&fleet_config(&scratch.path().join("f")), engine).unwrap();
+    let err = fleet
+        .open(&key(&fleet, "acme"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("Constraint") && !err.contains("secret-123"),
+        "{err}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_rebuild_stops_at_the_timeout() {
     let scratch = tempfile::tempdir().unwrap();
     let engine = DuckDbEngine::new(DuckDbConfig::default())
-        .on_rebuild(|_, _| async { Err(DuckDbError::Cancelled) });
+        .rebuild_timeout(Duration::from_millis(50))
+        .on_rebuild(|_, _| std::future::pending());
+    assert!(format!("{engine:?}").contains("rebuild_timeout: 50ms"));
     let fleet =
         DatabaseFleet::with_engine(&fleet_config(&scratch.path().join("f")), engine).unwrap();
     let key = key(&fleet, "acme");
     let err = fleet.open(&key).await.unwrap_err();
-    assert_eq!(
-        err.http_status(),
-        http::StatusCode::SERVICE_UNAVAILABLE,
+    assert!(
+        matches!(&err, FleetError::Unavailable { detail, .. } if detail.contains("did not end")),
         "{err}"
     );
     assert!(!fleet.path_of(&key).exists());
-    assert!(!wal_of(&fleet.path_of(&key)).exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_rebuild_keeps_the_old_file() {
+    let scratch = tempfile::tempdir().unwrap();
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let failing = Arc::clone(&fail);
+    let engine = DuckDbEngine::new(DuckDbConfig::default())
+        .setup(|conn| conn.execute_batch("CREATE TABLE IF NOT EXISTS kv (n BIGINT, v VARCHAR)"))
+        .on_rebuild(move |_, _| {
+            let fail = failing.load(Ordering::SeqCst);
+            async move {
+                if fail {
+                    Err(DuckDbError::Cancelled)
+                } else {
+                    Ok(())
+                }
+            }
+        });
+    let fleet =
+        DatabaseFleet::with_engine(&fleet_config(&scratch.path().join("f")), engine).unwrap();
+    let key = key(&fleet, "acme");
+    let path = fleet.path_of(&key);
+    let token = FencingToken::try_from(7_i64).unwrap();
+    let db = fleet.engine().open(&key, &path, Some(token)).await.unwrap();
+    PLAIN.write(&db, "kept").await.unwrap();
+    fleet.engine().close(&db);
+    drop(db);
+    fail.store(true, Ordering::SeqCst);
+    assert!(fleet.engine().rebuild(&key, &path).await.is_err());
+    assert_eq!(fleet.engine().epoch_stamp(&key, &path).unwrap(), Some(7));
+    assert!(!staging_of(&path).exists());
+    let db = fleet.open(&key).await.unwrap();
+    assert_eq!(values(db.handle()).await, ["kept"]);
+    drop(db);
+    fleet.close_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebuild_of_a_bad_file_is_refused() {
+    let scratch = tempfile::tempdir().unwrap();
+    let fleet = DatabaseFleet::with_engine(
+        &fleet_config(&scratch.path().join("f")),
+        DuckDbEngine::new(DuckDbConfig::default()),
+    )
+    .unwrap();
+    let key = key(&fleet, "acme");
+    let path = fleet.path_of(&key);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"not a database").unwrap();
+    let err = fleet.engine().rebuild(&key, &path).await.unwrap_err();
+    assert!(matches!(err, FleetError::Io { .. }), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"not a database");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_never_lowers_the_stamp() {
+    let scratch = tempfile::tempdir().unwrap();
+    let fleet = DatabaseFleet::with_engine(
+        &fleet_config(&scratch.path().join("f")),
+        DuckDbEngine::new(DuckDbConfig::default()),
+    )
+    .unwrap();
+    let key = key(&fleet, "acme");
+    let path = fleet.path_of(&key);
+    let engine = fleet.engine();
+    for (epoch, stamp) in [(Some(7), 7), (None, 7), (Some(9), 9)] {
+        let token = epoch.map(|e: i64| FencingToken::try_from(e).unwrap());
+        let db = engine.open(&key, &path, token).await.unwrap();
+        engine.close(&db);
+        drop(db);
+        assert_eq!(engine.epoch_stamp(&key, &path).unwrap(), Some(stamp));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slot_fleet_opens_and_rebuilds_slot_files() {
+    let scratch = tempfile::tempdir().unwrap();
+    let source = Source::default();
+    let mut config = fleet_config(&scratch.path().join("f"));
+    config.mode = autumn_web::fleet_layout::FleetMode::Slot;
+    let config = DuckDbFleetConfig::new(config);
+    let fleet =
+        DatabaseFleet::with_engine(&config.fleet, source.engine(config.engine.clone())).unwrap();
+    let key = fleet.key_for("acme").unwrap();
+    let db = fleet.open(&key).await.unwrap();
+    PLAIN.write(db.handle(), "s").await.unwrap();
+    drop(db);
+    let path = fleet.path_of(&key);
+    assert!(
+        path.to_string_lossy().contains("slot-"),
+        "{}",
+        path.display()
+    );
+    assert!(path.to_string_lossy().ends_with(".duckdb"));
+    assert_eq!(source.runs.load(Ordering::SeqCst), 1);
+    fleet.close_all().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -869,7 +1057,12 @@ fn a_fleet_error_keeps_its_status() {
         slot: 3,
     });
     assert_eq!(err.status(), http::StatusCode::MISDIRECTED_REQUEST);
-    assert!(err.to_string().contains("does not own slot 3"), "{err}");
+    let text = err.to_string();
+    assert!(
+        text.starts_with("the DuckDB fleet refused the call: "),
+        "{text}"
+    );
+    assert!(text.contains("does not own slot 3"), "{text}");
     assert!(!err.is_retryable());
     assert_eq!(err.detail(), None);
     assert_eq!(err.class(), None);
@@ -935,7 +1128,7 @@ async fn two_tenants_are_isolated() {
         .query(format!("ATTACH '{}' AS other", g.display()))
         .execute()
         .await;
-    assert!(attach.is_err());
+    assert_eq!(attach.unwrap_err().class(), Some("Permission"));
     drop((acme, globex));
     runtime.shutdown().await;
 }
@@ -1004,7 +1197,7 @@ async fn own(
             store,
             OwnerId::new("host-a").unwrap(),
             vec![SlotRange::new(slot, slot).unwrap()],
-            Duration::from_secs(30),
+            Duration::from_hours(1),
         )
         .unwrap(),
     );
@@ -1025,25 +1218,70 @@ fn other_slot(fleet: &DatabaseFleet<DuckDbEngine>, tenant: &str) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_primary_open_warms_and_rebuilds_the_sidecar() {
+async fn the_primary_open_opens_the_sidecar_file() {
     let scratch = tempfile::tempdir().unwrap();
     let pair = Pair::new(scratch.path());
     pair.source.put("acme", &["x"]);
     attach_sidecar(&pair.primary, &pair.duck).unwrap();
+
+    // The first use makes the file with the rebuild hooks.
+    let lease = FleetDuckDb::for_key(&pair.state, "acme").await.unwrap();
+    assert_eq!(values(&lease).await, ["x"]);
+    drop(lease);
+    let key = pair.duck_key("acme");
+    pair.duck.close(&key).await;
+    assert!(pair.duck.open_keys().is_empty());
+
+    // A primary open opens the file again. It runs no rebuild.
     let db = pair
         .primary
         .open(&pair.primary.key_for("acme").unwrap())
         .await
         .unwrap();
-    let key = pair.duck_key("acme");
-    let path = pair.duck.path_of(&key);
-    assert!(eventually(|| path.is_file() && pair.source.runs.load(Ordering::SeqCst) == 1).await);
+    assert!(eventually(|| pair.duck.open_keys() == [key.clone()]).await);
+    assert_eq!(pair.source.runs.load(Ordering::SeqCst), 1);
     drop(db);
+    pair.duck.close_all().await;
+    pair.primary.close_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_of_the_primary_rebuilds_the_sidecar() {
+    let scratch = tempfile::tempdir().unwrap();
+    let pair = Pair::new(scratch.path());
+    pair.source.put("acme", &["old"]);
+    attach_sidecar(&pair.primary, &pair.duck).unwrap();
+    let primary_key = pair.primary.key_for("acme").unwrap();
+    drop(pair.primary.open(&primary_key).await.unwrap());
     let lease = FleetDuckDb::for_key(&pair.state, "acme").await.unwrap();
-    assert_eq!(values(&lease).await, ["x"]);
+    assert_eq!(values(&lease).await, ["old"]);
+    drop(lease);
+    let path = pair.duck.path_of(&pair.duck_key("acme"));
+
+    // The primary has no replica, so the restore fails. It releases the files first.
+    pair.source.put("acme", &["new"]);
+    assert!(pair.primary.restore_latest(&primary_key).await.is_err());
+    assert!(eventually(|| !path.exists()).await);
+    let lease = FleetDuckDb::for_key(&pair.state, "acme").await.unwrap();
+    assert_eq!(values(&lease).await, ["new"]);
     drop(lease);
     pair.duck.close_all().await;
     pair.primary.close_all().await;
+}
+
+#[test]
+fn a_sidecar_hook_with_no_runtime_does_nothing() {
+    let scratch = tempfile::tempdir().unwrap();
+    let duck = DatabaseFleet::with_engine(
+        &fleet_config(scratch.path()),
+        DuckDbEngine::new(DuckDbConfig::default()),
+    )
+    .unwrap();
+    let key = duck.key_for("acme").unwrap();
+    let sidecar = DuckDbSidecar::new(duck);
+    FleetLifecycle::<SqliteEngine>::release(&sidecar, &key);
+    FleetLifecycle::<SqliteEngine>::on_delete(&sidecar, &key);
+    assert!(sidecar.queue_is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1074,7 +1312,11 @@ async fn a_non_owner_gets_a_421() {
     let other = other_slot(&pair.duck, "acme");
 
     let err = FleetDuckDb::for_key(&pair.state, &other).await.unwrap_err();
-    assert_eq!(err.status(), http::StatusCode::MISDIRECTED_REQUEST, "{err}");
+    assert!(
+        matches!(&err, DuckDbError::Fleet(f) if matches!(f.error(), FleetError::NotOwner { .. })),
+        "{err}"
+    );
+    assert_eq!(err.status(), http::StatusCode::MISDIRECTED_REQUEST);
     let (mut parts, ()) = http::Request::new(()).into_parts();
     parts
         .extensions
@@ -1114,6 +1356,8 @@ async fn the_sidecar_closes_a_file_of_a_lost_slot() {
     .unwrap();
     assert!(ownership.lose(slot, newer));
     assert!(eventually(|| pair.duck.open_keys().is_empty()).await);
+    let err = FleetDuckDb::for_key(&pair.state, "acme").await.unwrap_err();
+    assert_eq!(err.status(), http::StatusCode::MISDIRECTED_REQUEST);
     stop.cancel();
     fence.await.unwrap();
     pair.primary.close_all().await;
@@ -1138,6 +1382,32 @@ fn a_sidecar_needs_its_own_root_and_the_primary_mode() {
         DatabaseFleet::with_engine(&slots, DuckDbEngine::new(DuckDbConfig::default())).unwrap();
     let err = attach_sidecar(&primary, &slot_fleet).unwrap_err();
     assert!(err.to_string().contains("mode"), "{err}");
+    let generations = DatabaseFleet::with_engine(
+        &fleet_config(&scratch.path().join("gen")),
+        DuckDbEngine::new(DuckDbConfig::default()).ship_every(Duration::from_mins(1)),
+    )
+    .unwrap();
+    let err = attach_sidecar(&primary, &generations).unwrap_err();
+    assert!(err.to_string().contains("rebuild"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sidecar_with_its_own_ownership_is_refused() {
+    let scratch = tempfile::tempdir().unwrap();
+    let pair = Pair::new(scratch.path());
+    let other = DatabaseFleet::builder(fleet_config(&scratch.path().join("other")))
+        .build()
+        .unwrap();
+    let ownership = own(&other, scratch.path(), "acme").await;
+    pair.duck.install_ownership(ownership).unwrap();
+    // The primary has no ownership, but the sidecar has one.
+    let err = attach_sidecar(&pair.primary, &pair.duck).unwrap_err();
+    assert!(err.to_string().contains("ownership"), "{err}");
+    // The primary has another ownership.
+    let primary_ownership = own(&pair.primary, scratch.path(), "acme").await;
+    let err = attach_sidecar(&pair.primary, &pair.duck).unwrap_err();
+    assert!(err.to_string().contains("ownership"), "{err}");
+    drop(primary_ownership);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1167,8 +1437,11 @@ async fn the_plugin_follows_the_primary_fleet() {
             .unwrap(),
     );
     let key = runtime.fleet.key_for("acme").unwrap();
-    let path = runtime.fleet.path_of(&key);
-    assert!(eventually(|| path.is_file()).await);
+    // The sidecar always makes a missing file.
+    let lease = FleetDuckDb::for_key(&state, "acme").await.unwrap();
+    assert!(runtime.fleet.path_of(&key).is_file());
+    assert_eq!(lease.0.epoch(), ownership.epoch_for(key.routing_slot()));
+    drop(lease);
     runtime.shutdown().await;
     // The sidecar does not release the slots of its primary.
     assert!(ownership.epoch_for(key.routing_slot()).is_some());
@@ -1224,4 +1497,26 @@ fn the_readme_config_is_valid() {
     let config = DuckDbFleetConfig::from_table("duckdb_fleet", section).unwrap();
     assert_eq!(config.engine, instance_defaults());
     assert!(matches!(config.engine().ship_mode(), ShipMode::Rebuild));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fleet_with_ownership_claims_and_releases_its_slots() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut config = DuckDbFleetConfig::from_table(
+        "duckdb_fleet",
+        table("mode = \"tenant\"\nroot = \"r\"\ncreate_on_demand = true\n[ownership]\nowner = \"host-a\""),
+    )
+    .unwrap();
+    config.fleet.root = scratch.path().join("fleet").display().to_string();
+    let state = AppState::for_test().with_pool(control_pool(scratch.path()));
+    let runtime = start(&state, &config, config.engine(), None).await.unwrap();
+    let ownership = Arc::clone(runtime.fleet.ownership().unwrap());
+    let lease = FleetDuckDb::for_key(&state, "acme").await.unwrap();
+    let slot = lease.0.key().routing_slot();
+    assert!(lease.0.epoch().is_some());
+    assert_eq!(lease.0.epoch(), ownership.epoch_for(slot));
+    drop(lease);
+    runtime.shutdown().await;
+    // The fleet claimed its slots, so it releases them at shutdown.
+    assert_eq!(ownership.epoch_for(slot), None);
 }

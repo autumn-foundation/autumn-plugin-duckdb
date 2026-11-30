@@ -183,7 +183,7 @@ The error text and the debug text show the DuckDB error class only, for example 
 
 ## Fleets
 
-The `fleet` feature gives each tenant (or each slot) its own DuckDB file. Autumn core runs the fleet: keys, paths, opens, idle closes, the memory budget, slot ownership and fencing. The plugin gives the DuckDB engine and the `FleetDuckDb` extractor. The fleet needs an Autumn database backend: turn on the `postgres` or the `sqlite` feature of `autumn-web`.
+The `fleet` feature gives each tenant (or each slot) its own DuckDB file. Autumn core runs the fleet: keys, paths, opens, idle closes, the memory budget, slot ownership and fencing. The plugin gives the DuckDB engine and the `FleetDuckDb` extractor. The fleet needs an Autumn database backend: turn on the `postgres` or the `sqlite` feature of `autumn-web`. A sidecar of the SQLite fleet needs the `sqlite` feature.
 
 ```toml
 [dependencies]
@@ -195,8 +195,9 @@ autumn-plugin-duckdb = { version = "0.4", features = ["fleet"] }
 Use this mode for per-tenant analytics next to a SQLite fleet (`[database.fleet]`). The DuckDB file of a tenant follows the SQLite database of that tenant:
 
 - It uses the same keys, so it uses the same slot and the same owner. The sidecar never claims slots.
-- When the SQLite database opens, the sidecar opens the DuckDB file. A missing file is made again with the rebuild hooks.
-- A delete or a restore of the SQLite database closes the DuckDB file. A delete also deletes it.
+- When the SQLite database opens, the sidecar opens the DuckDB file, if it is there.
+- The first `FleetDuckDb` use makes a missing file. The rebuild hooks fill it.
+- A delete, a restore or a new owner of the SQLite database deletes the DuckDB file. The next use rebuilds it.
 
 ```rust,no_run
 # #[cfg(feature = "fleet")]
@@ -232,7 +233,16 @@ pub async fn run() {
 # fn main() {}
 ```
 
-The sidecar root must not be the SQLite fleet root. The mode must be the SQLite fleet mode. Do not set `[duckdb_fleet.ownership]` for a sidecar.
+The rebuild hooks run after the lockdown, so SQL in a hook cannot read files. Read the source rows in Rust. Then insert them with `bind` or an appender. Do not turn on external access for a hook: each tenant could then read the files of the other tenants.
+
+Rules for a sidecar:
+
+- The sidecar root must not be the SQLite fleet root.
+- The mode must be the SQLite fleet mode.
+- The ship mode must be `rebuild`.
+- Do not set `[duckdb_fleet.ownership]`.
+- `FleetDuckDb` makes a file for each tenant it gets. Let only known tenants reach it, for example with the Autumn tenancy middleware.
+- At shutdown, Autumn releases the slots before the sidecar closes its files. The sidecar closes the files of a lost slot within one second.
 
 ### A fleet with its own ownership
 
@@ -250,8 +260,9 @@ create_on_demand = true              # a sidecar always creates a missing file
 path = "{bucket}/{tenant}.duckdb"    # the default; "{bucket}/slot-{slot}.duckdb" in slot mode
 max_resident_bytes = 4294967296      # the memory budget of all open files
 ship_mode = "rebuild"                # "rebuild" (no replica) or "generations"
-# ship_every_secs = 60               # the interval of "generations"
+# ship_every_secs = 60               # the interval of "generations": 1 to 86400
 # resident_bytes = 268435456         # the default is engine.memory_limit in bytes
+rebuild_timeout_secs = 300           # the time limit of the rebuild hooks of one build: 1 to 86400
 
 [duckdb_fleet.engine]                # a key that is not set gets the fleet default
 threads = 1                          # the fleet default
@@ -266,10 +277,11 @@ max_connections = 4                  # the fleet default
 - The extractor opens the file of the request tenant. It gives `400` with no tenant and `421` when another host owns the slot. `FleetDuckDb::for_key(&state, tenant)` opens a file in a job. Its error is `DuckDbError::Fleet`, with the same status.
 - Each file has the table `autumn_fleet.identity`. It holds the tenant key and the ownership epoch. A file of another key, or of a newer epoch, does not open.
 - Rebuild mode is the default. The file holds derived data: the rebuild hooks make it again from the tenant source. A restore runs the hooks on a new file. `ship_mode = "generations"` ships the file to the Autumn replica.
+- The engine builds a new file in a staging file. It puts the file at its path only after the hooks succeed. A failed build keeps the old file.
 - Each file counts its `memory_limit` against `max_resident_bytes`. Above the budget, the fleet closes the oldest idle file.
 - A snapshot waits for the calls of the file, runs `CHECKPOINT` and copies the file.
 - The plugin closes idle files, and all files at shutdown, in each role.
-- All other rules stay: a blocking thread for each call, a deadline with an interrupt, a new connection for each call, no external access, and a locked configuration.
+- All other rules stay. Each call runs on a blocking thread and has a deadline with an interrupt. Each call gets a new connection. External access stays off. The plugin locks the configuration.
 - The engine passes the Autumn fleet conformance kit (`autumn_web::plugin_conformance::fleet`).
 
 ## Operations

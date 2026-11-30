@@ -12,9 +12,11 @@
 //!   so the check and the stamp are atomic.
 //! - `open` refuses a file of another key ([`FleetError::Misplaced`]) and a newer epoch
 //!   ([`FleetError::NewerEpoch`]). It never lowers the stamp.
-//! - When `open` makes a new file, it runs the rebuild hooks. A failed hook refuses the open
-//!   and deletes the new file. The next open tries again.
-//! - `rebuild` keeps the stamp, deletes the file, makes a new file and runs the rebuild hooks.
+//! - A new file comes from a build: a staging file, the stamp, the rebuild hooks and `CHECKPOINT`.
+//!   Then a link puts it at the path. So the path never holds a partial file.
+//!   A failed build, or a build past the rebuild timeout, refuses the open. The next open tries again.
+//! - `rebuild` reads the stamp, builds a new file with it and renames it over the old file.
+//!   A failed build keeps the old file. A stamp that cannot be read stops the rebuild.
 //! - `close` refuses new calls and interrupts open calls. With no open call, it runs `CHECKPOINT`.
 //!   DuckDB closes the file when the last call ends.
 //! - `snapshot` waits for all connections of the pool, runs `CHECKPOINT`, and copies the file.
@@ -22,7 +24,8 @@
 //! - `remove` deletes the file and its `.wal` file.
 //! - The ship mode is [`ShipMode::Rebuild`]: the file holds derived data. `ship_every` selects
 //!   [`ShipMode::Generations`].
-//! - `resident_bytes` is the `memory_limit` in bytes, unless the engine sets it.
+//! - `resident_bytes` is the `memory_limit` in bytes. [`DuckDbEngine::resident_bytes`] overrides it.
+//!   With no size in `memory_limit`, it is [`DEFAULT_RESIDENT_BYTES`].
 //! - A fleet error has the DuckDB error class only, never the DuckDB message.
 //!
 //! [`DuckDbFleetPlugin`] reads `[duckdb_fleet]`, makes the fleet and puts it in the app state.
@@ -36,9 +39,11 @@
 //!   a role that opens a database must also close it.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -54,6 +59,7 @@ use autumn_web::plugin::Plugin;
 use autumn_web::reexports::tokio_util::sync::CancellationToken;
 use autumn_web::{AppState, AutumnError};
 use duckdb::Connection;
+use tokio::sync::oneshot;
 
 use crate::client::DuckDb;
 use crate::config::{AccessMode, ConfigError, DuckDbConfig, layered_section};
@@ -72,6 +78,12 @@ pub const DEFAULT_SHIP_EVERY: Duration = Duration::from_mins(1);
 
 /// The default memory that the fleet counts for one open database: 256 MiB.
 pub const DEFAULT_RESIDENT_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The default time limit of all rebuild hooks of one build.
+pub const DEFAULT_REBUILD_TIMEOUT: Duration = Duration::from_mins(5);
+
+/// The longest `ship_every` and rebuild timeout that the configuration accepts: one day.
+const MAX_INTERVAL: Duration = Duration::from_hours(24);
 
 /// The default DuckDB threads of one database in a fleet.
 pub const DEFAULT_THREADS: u32 = 1;
@@ -120,6 +132,7 @@ pub struct DuckDbEngine {
     metrics: Arc<Metrics>,
     ship_every: Option<Duration>,
     resident_bytes: u64,
+    rebuild_timeout: Duration,
 }
 
 impl DuckDbEngine {
@@ -138,7 +151,17 @@ impl DuckDbEngine {
             metrics: Arc::default(),
             ship_every: None,
             resident_bytes,
+            rebuild_timeout: DEFAULT_REBUILD_TIMEOUT,
         }
+    }
+
+    /// Sets the time limit of all rebuild hooks of one build. The default is [`DEFAULT_REBUILD_TIMEOUT`].
+    ///
+    /// At the limit, the build fails and the engine deletes the new file.
+    #[must_use]
+    pub const fn rebuild_timeout(mut self, timeout: Duration) -> Self {
+        self.rebuild_timeout = timeout;
+        self
     }
 
     /// Selects [`ShipMode::Generations`]: the fleet ships a generation each `every`.
@@ -153,7 +176,9 @@ impl DuckDbEngine {
     /// Adds an async hook that fills a new database from the tenant source.
     ///
     /// It runs when the open makes a new file, and in [`FleetEngine::rebuild`].
-    /// It gets the key and the open database. A failed hook refuses the open and deletes the file.
+    /// It gets the key and the open database. The hooks run after the lockdown: SQL cannot read files.
+    /// Read the source in Rust. Then insert the rows with [`Param`](crate::Param) or an appender.
+    /// A failed hook, or a hook past the rebuild timeout, refuses the open. The old file stays.
     #[must_use]
     pub fn on_rebuild<F, Fut>(mut self, hook: F) -> Self
     where
@@ -190,15 +215,12 @@ impl DuckDbEngine {
         config
     }
 
-    /// Opens the file, stamps it and, for a new file, runs the rebuild hooks.
-    ///
-    /// A failure closes the database. It also deletes a new file, so the next open tries again.
+    /// Opens the file and stamps it. A failed stamp closes the database.
     async fn open_stamped(
         &self,
         key: &FleetDbKey,
         path: &Path,
         epoch: u64,
-        created: bool,
     ) -> Result<DuckDb, FleetError> {
         let db = DuckDb::open_with(
             self.config_for(path),
@@ -213,33 +235,81 @@ impl DuckDbEngine {
             .await
             .map_err(engine_error("stamp database"))
             .and_then(|stamped| stamped);
-        let ready = match stamped {
-            Ok(()) if created => self.run_rebuilds(key, &db).await,
-            other => other,
-        };
-        if let Err(err) = ready {
+        if let Err(err) = stamped {
             close_blocking(&db).await;
-            if created {
-                let path = path.to_path_buf();
-                if let Err(undo) = blocking("delete database", move || remove_files(&path)).await {
-                    tracing::warn!(%undo, "a new DuckDB fleet file was not deleted");
-                }
-            }
             return Err(err);
         }
         Ok(db)
     }
 
-    async fn run_rebuilds(&self, key: &FleetDbKey, db: &DuckDb) -> Result<(), FleetError> {
-        for hook in &self.rebuilds {
-            hook(key.clone(), db.clone())
-                .await
-                .map_err(|err| FleetError::Unavailable {
-                    name: key.name(),
-                    detail: format!("a rebuild hook failed: {}", safe_text(&err)),
-                })?;
+    /// Builds a complete file at `path`: a staging file, the stamp and the rebuild hooks.
+    ///
+    /// Then a link puts a new file at `path`, or a rename replaces the old file.
+    /// So `path` never holds a partial file. A failure deletes the staging file.
+    async fn build(
+        &self,
+        key: &FleetDbKey,
+        path: &Path,
+        epoch: u64,
+        replace: bool,
+    ) -> Result<(), FleetError> {
+        let staging = staging_of(path);
+        let file = staging.clone();
+        blocking("build database", move || {
+            remove_files(&file)?;
+            prepare(&file).map(drop)
+        })
+        .await?;
+        let built = match self.open_stamped(key, &staging, epoch).await {
+            Ok(db) => {
+                let filled = self.run_rebuilds(key, &db).await;
+                let flushed = match filled {
+                    Ok(()) => db
+                        .exclusive(|root| Ok(root.execute_batch("CHECKPOINT")?))
+                        .await
+                        .map_err(engine_error("build database")),
+                    Err(err) => Err(err),
+                };
+                close_blocking(&db).await;
+                flushed
+            }
+            Err(err) => Err(err),
+        };
+        let (file, target) = (staging.clone(), path.to_path_buf());
+        let placed = match built {
+            Ok(()) => blocking("build database", move || place(&file, &target, replace)).await,
+            Err(err) => Err(err),
+        };
+        if placed.is_err()
+            && let Err(undo) = blocking("build database", move || remove_files(&staging)).await
+        {
+            tracing::warn!(%undo, "a DuckDB staging file was not deleted");
         }
-        Ok(())
+        placed
+    }
+
+    /// Runs the rebuild hooks in order, within the rebuild timeout.
+    async fn run_rebuilds(&self, key: &FleetDbKey, db: &DuckDb) -> Result<(), FleetError> {
+        let failed = |detail: String| FleetError::Unavailable {
+            name: key.name(),
+            detail,
+        };
+        let hooks = async {
+            for hook in &self.rebuilds {
+                hook(key.clone(), db.clone())
+                    .await
+                    .map_err(|err| failed(format!("a rebuild hook failed: {}", safe_text(&err))))?;
+            }
+            Ok(())
+        };
+        tokio::time::timeout(self.rebuild_timeout, hooks)
+            .await
+            .map_err(|_| {
+                failed(format!(
+                    "the rebuild hooks did not end in {:?}",
+                    self.rebuild_timeout
+                ))
+            })?
     }
 }
 
@@ -250,6 +320,7 @@ impl std::fmt::Debug for DuckDbEngine {
             .field("rebuilds", &self.rebuilds.len())
             .field("ship_every", &self.ship_every)
             .field("resident_bytes", &self.resident_bytes)
+            .field("rebuild_timeout", &self.rebuild_timeout)
             .finish_non_exhaustive()
     }
 }
@@ -292,11 +363,17 @@ async fn close_blocking(db: &DuckDb) {
 }
 
 /// Makes the directory of `path`. Returns `true` if no file is at `path`.
+///
+/// It also deletes a staging file that a stopped build of this process left.
 fn prepare(path: &Path) -> Result<bool, FleetError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(io_error("create directory"))?;
     }
-    Ok(!path.is_file())
+    let missing = !path.is_file();
+    if missing {
+        remove_files(&staging_of(path))?;
+    }
+    Ok(missing)
 }
 
 /// Deletes the file at `path` and its `.wal` file. Returns `false` if no file was there.
@@ -320,7 +397,11 @@ fn read_stamp(path: &Path) -> Result<Option<u64>, FleetError> {
         return Ok(None);
     }
     let read = || -> duckdb::Result<Option<u64>> {
-        let flags = duckdb::Config::default().access_mode(duckdb::AccessMode::ReadOnly)?;
+        let flags = duckdb::Config::default()
+            .access_mode(duckdb::AccessMode::ReadOnly)?
+            .with("autoinstall_known_extensions", "false")?
+            .with("autoload_known_extensions", "false")?
+            .with("enable_external_access", "false")?;
         let conn = Connection::open_with_flags(path, flags)?;
         let known: i64 = conn.query_row(
             "SELECT count(*) FROM duckdb_tables() \
@@ -346,6 +427,50 @@ fn io_error(op: &'static str) -> impl FnOnce(std::io::Error) -> FleetError {
         op,
         detail: err.to_string(),
     }
+}
+
+/// The staging file of `path` for this process: the engine builds a new file there.
+///
+/// The name has the process id, so two processes never share a staging file.
+fn staging_of(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".building-{}", std::process::id()));
+    PathBuf::from(name)
+}
+
+/// Puts the built staging file at `path`.
+///
+/// The build ran `CHECKPOINT` and closed the file, so a WAL file has no data.
+/// A new file uses a hard link: it fails if another process put a file there first.
+/// Then the engine opens that file. A rebuild renames over the old file.
+fn place(staging: &Path, path: &Path, replace: bool) -> Result<(), FleetError> {
+    let failed = io_error("build database");
+    match std::fs::metadata(wal_of(staging)) {
+        Ok(wal) if wal.len() > 0 => {
+            return Err(FleetError::Io {
+                op: "build database",
+                detail: "the new file has data in its WAL".to_owned(),
+            });
+        }
+        Ok(_) => std::fs::remove_file(wal_of(staging)).map_err(io_error("build database"))?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(failed(err)),
+    }
+    if replace {
+        // The old WAL first: an old WAL must never meet the new file.
+        match std::fs::remove_file(wal_of(path)) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(io_error("build database")(err)),
+        }
+        return std::fs::rename(staging, path).map_err(io_error("build database"));
+    }
+    match std::fs::hard_link(staging, path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(failed(err)),
+    }
+    std::fs::remove_file(staging).map_err(io_error("build database"))
 }
 
 /// The DuckDB `.wal` file of `path`.
@@ -420,7 +545,10 @@ impl FleetEngine for DuckDbEngine {
         let file = path.to_path_buf();
         let created = blocking("create directory", move || prepare(&file)).await?;
         let epoch = epoch.map_or(0, FencingToken::get);
-        self.open_stamped(key, path, epoch, created).await
+        if created {
+            self.build(key, path, epoch, false).await?;
+        }
+        self.open_stamped(key, path, epoch).await
     }
 
     fn close(&self, handle: &DuckDb) {
@@ -488,18 +616,13 @@ impl FleetEngine for DuckDbEngine {
     }
 
     async fn rebuild(&self, key: &FleetDbKey, path: &Path) -> Result<(), FleetError> {
-        // Keep the stamp: a rebuild never lowers it. A file with no readable stamp counts as 0.
+        // Keep the stamp: a rebuild never lowers it. A stamp that cannot be read stops the rebuild.
         let file = path.to_path_buf();
         let epoch = blocking("rebuild database", move || {
-            let epoch = read_stamp(&file).ok().flatten().unwrap_or(0);
-            remove_files(&file)?;
-            prepare(&file)?;
-            Ok(epoch)
+            Ok(read_stamp(&file)?.unwrap_or(0))
         })
         .await?;
-        let db = self.open_stamped(key, path, epoch, true).await?;
-        close_blocking(&db).await;
-        Ok(())
+        self.build(key, path, epoch, true).await
     }
 }
 
@@ -550,7 +673,7 @@ impl axum::extract::FromRequestParts<AppState> for FleetDuckDb {
 
 /// A [`FleetError`] in a [`DuckDbError::Fleet`]. It keeps the Autumn status.
 ///
-/// The debug text shows the status only.
+/// The debug text shows the status only. Two failures are equal only if they share one error.
 #[derive(Clone)]
 pub struct FleetFailure(Arc<FleetError>);
 
@@ -610,15 +733,19 @@ impl From<FleetError> for DuckDbError {
 /// Makes `sidecar` follow the keys of `primary`, for example a `SQLite` fleet.
 ///
 /// - The sidecar shares the slot ownership of `primary`. It never claims slots.
-///   Attach it after the ownership of `primary` starts.
-/// - An open of a `primary` database also opens the sidecar database, on a task.
-/// - `release` closes the sidecar database. `on_delete` deletes it.
+/// - The sidecar holds derived data. It must use [`ShipMode::Rebuild`].
+/// - An open of a `primary` database opens the sidecar file, if it is there.
+/// - A delete, a restore or a new owner of a `primary` database deletes the sidecar file.
+///   The next open rebuilds it.
+/// - The hooks start their work on a task. The tasks of one key run in order.
 ///
-/// Attach before the first open of `primary`.
+/// Attach once, after the ownership of `primary` starts and before its first open.
+/// Then call [`spawn_sidecar_fence`]. It closes the sidecar files of lost slots.
 ///
 /// # Errors
 ///
-/// Returns [`FleetError::Io`] if the fleets have other modes, share a root, or have other ownership.
+/// Returns [`FleetError::Io`] if the fleets have other modes or share a root,
+/// if the sidecar is not in rebuild mode, or if the sidecar has its own ownership.
 pub fn attach_sidecar<E: FleetEngine>(
     primary: &DatabaseFleet<E>,
     sidecar: &DatabaseFleet<DuckDbEngine>,
@@ -641,20 +768,22 @@ pub fn attach_sidecar<E: FleetEngine>(
             "the sidecar root must not be the primary root".to_owned(),
         ));
     }
-    if let Some(ownership) = primary.ownership() {
-        match sidecar.ownership() {
-            Some(own) if Arc::ptr_eq(own, ownership) => {}
-            Some(_) => {
-                return Err(refuse(
-                    "the sidecar has its own ownership: remove it".to_owned(),
-                ));
-            }
-            None => sidecar.install_ownership(Arc::clone(ownership))?,
-        }
+    if !matches!(sidecar.engine().ship_mode(), ShipMode::Rebuild) {
+        return Err(refuse(
+            "a sidecar holds derived data: it must use rebuild mode".to_owned(),
+        ));
     }
-    primary.add_lifecycle(Arc::new(DuckDbSidecar {
-        duck: sidecar.clone(),
-    }));
+    match (primary.ownership(), sidecar.ownership()) {
+        (Some(ownership), Some(own)) if Arc::ptr_eq(own, ownership) => {}
+        (_, Some(_)) => {
+            return Err(refuse(
+                "the sidecar has its own ownership: remove it".to_owned(),
+            ));
+        }
+        (Some(ownership), None) => sidecar.install_ownership(Arc::clone(ownership))?,
+        (None, None) => {}
+    }
+    primary.add_lifecycle(Arc::new(DuckDbSidecar::new(sidecar.clone())));
     Ok(())
 }
 
@@ -687,16 +816,39 @@ pub fn spawn_sidecar_fence(
     }))
 }
 
+/// For each key name: the id of the last sidecar task and a signal at its end.
+type TaskQueue = HashMap<String, (u64, oneshot::Receiver<()>)>;
+
 /// The lifecycle hooks of a DuckDB sidecar on a primary fleet. See [`attach_sidecar`].
 ///
 /// `on_open` runs on a blocking thread. `release` and `on_delete` run on an async thread.
 /// So each hook starts its work on a task and does not wait.
+/// Each task of a key waits for the task before it, so a late open never follows a delete.
 struct DuckDbSidecar {
     duck: DatabaseFleet<DuckDbEngine>,
+    queue: Arc<Mutex<TaskQueue>>,
+    next: AtomicU64,
 }
 
 impl DuckDbSidecar {
-    /// Runs `work` on the sidecar database of `name`, on a task.
+    fn new(duck: DatabaseFleet<DuckDbEngine>) -> Self {
+        Self {
+            duck,
+            queue: Arc::default(),
+            next: AtomicU64::new(0),
+        }
+    }
+
+    /// Returns `true` when no task waits or runs.
+    #[cfg(test)]
+    fn queue_is_empty(&self) -> bool {
+        self.queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    }
+
+    /// Runs `work` on the sidecar database of `name`, on a task, after the earlier tasks of `name`.
     fn spawn<F, Fut>(&self, op: &'static str, name: String, work: F)
     where
         F: FnOnce(DatabaseFleet<DuckDbEngine>, FleetDbKey) -> Fut + Send + 'static,
@@ -706,18 +858,35 @@ impl DuckDbSidecar {
             tracing::warn!(op, "the DuckDB sidecar has no Tokio runtime");
             return;
         };
-        let duck = self.duck.clone();
+        let id = self.next.fetch_add(1, AtomicOrdering::Relaxed);
+        let (done, wait) = oneshot::channel::<()>();
+        let before = self
+            .queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(name.clone(), (id, wait))
+            .map(|(_, before)| before);
+        let (duck, queue) = (self.duck.clone(), Arc::clone(&self.queue));
         runtime.spawn(async move {
-            let done = match duck.key_for_name(&name) {
+            // The next task waits until `done` drops.
+            let _done = done;
+            if let Some(before) = before {
+                let _ = before.await;
+            }
+            let result = match duck.key_for_name(&name) {
                 Ok(key) => work(duck, key).await,
                 Err(err) => Err(err),
             };
-            if let Err(err) = done {
+            if let Err(err) = result {
                 tracing::warn!(
                     op,
                     status = err.http_status().as_u16(),
                     "a DuckDB sidecar step failed"
                 );
+            }
+            let mut queue = queue.lock().unwrap_or_else(PoisonError::into_inner);
+            if queue.get(&name).is_some_and(|(last, _)| *last == id) {
+                queue.remove(&name);
             }
         });
     }
@@ -725,16 +894,20 @@ impl DuckDbSidecar {
 
 impl<E: FleetEngine> FleetLifecycle<E> for DuckDbSidecar {
     fn on_open(&self, db: &FleetDatabase<E>) -> Result<(), String> {
+        // A background open: it makes no file and runs no rebuild. A sweep of the primary stays cheap.
         self.spawn("open", db.key().name(), |duck, key| async move {
-            duck.open(&key).await.map(drop)
+            match duck.open_background(&key).await {
+                Ok(_) | Err(FleetError::NotFound { .. }) => Ok(()),
+                Err(err) => Err(err),
+            }
         });
         Ok(())
     }
 
     fn release(&self, key: &FleetDbKey) {
-        self.spawn("close", key.name(), |duck, key| async move {
-            duck.close(&key).await;
-            Ok(())
+        // The primary file changes: a restore, a new owner or a delete. The derived file is stale.
+        self.spawn("delete", key.name(), |duck, key| async move {
+            duck.delete(&key).await.map(drop)
         });
     }
 
@@ -787,7 +960,8 @@ fn follow<E: FleetEngine>() -> Follow {
 ///
 /// - `ship_mode`: `"rebuild"` (the default, no replica) or `"generations"`.
 /// - `ship_every_secs`: the interval of `"generations"`. The default is 60.
-/// - `resident_bytes`: the memory that one open database counts. The default is `engine.memory_limit`.
+/// - `resident_bytes`: the memory that one open database counts. The default is `engine.memory_limit` in bytes.
+/// - `rebuild_timeout_secs`: the time limit of all rebuild hooks of one build. The default is 300.
 ///
 /// `engine` has the `[duckdb]` keys, except `path`. A key that it does not set comes from
 /// [`instance_defaults`]. The variables `AUTUMN_DUCKDB_FLEET__ROOT` and
@@ -803,6 +977,8 @@ pub struct DuckDbFleetConfig {
     pub ship_every: Option<Duration>,
     /// The memory that the fleet counts for one open database. `None` reads `engine.memory_limit`.
     pub resident_bytes: Option<u64>,
+    /// The time limit of all rebuild hooks of one build.
+    pub rebuild_timeout: Duration,
 }
 
 impl DuckDbFleetConfig {
@@ -816,6 +992,7 @@ impl DuckDbFleetConfig {
             engine: instance_defaults(),
             ship_every: None,
             resident_bytes: None,
+            rebuild_timeout: DEFAULT_REBUILD_TIMEOUT,
         }
     }
 
@@ -902,6 +1079,17 @@ impl DuckDbFleetConfig {
                     .ok_or_else(|| bad("ship_every_secs", &"must be a whole number of seconds"))?,
             )),
         };
+        let rebuild_timeout = match table.remove("rebuild_timeout_secs") {
+            None => DEFAULT_REBUILD_TIMEOUT,
+            Some(value) => Duration::from_secs(
+                value
+                    .as_integer()
+                    .and_then(|v| u64::try_from(v).ok())
+                    .ok_or_else(|| {
+                        bad("rebuild_timeout_secs", &"must be a whole number of seconds")
+                    })?,
+            ),
+        };
         let resident_bytes = match table.remove("resident_bytes") {
             None => None,
             Some(value) => Some(
@@ -919,6 +1107,7 @@ impl DuckDbFleetConfig {
             engine,
             ship_every,
             resident_bytes,
+            rebuild_timeout,
         };
         config.validate_section(section)?;
         Ok(config)
@@ -941,19 +1130,25 @@ impl DuckDbFleetConfig {
         if self.resident_bytes == Some(0) {
             return fail("resident_bytes", "must be 1 or more");
         }
-        if self.ship_every.is_some_and(|every| every.is_zero()) {
-            return fail("ship_every_secs", "must be 1 or more");
+        if self
+            .ship_every
+            .is_some_and(|every| every.is_zero() || every > MAX_INTERVAL)
+        {
+            return fail("ship_every_secs", "must be 1 to 86400");
+        }
+        if self.rebuild_timeout.is_zero() || self.rebuild_timeout > MAX_INTERVAL {
+            return fail("rebuild_timeout_secs", "must be 1 to 86400");
         }
         let sized = self
             .engine
             .memory_limit
             .as_deref()
             .and_then(crate::memory::parse)
-            .is_some();
+            .is_some_and(|bytes| bytes > 0);
         if self.resident_bytes.is_none() && !sized {
             return fail(
                 "resident_bytes",
-                "must be set when engine.memory_limit is not a size, for example \"256MiB\"",
+                "must be set when engine.memory_limit is not a size above 0, for example \"256MiB\"",
             );
         }
         if self.engine.access_mode == AccessMode::ReadOnly {
@@ -970,7 +1165,8 @@ impl DuckDbFleetConfig {
     /// Makes the engine of this configuration.
     #[must_use]
     pub fn engine(&self) -> DuckDbEngine {
-        let mut engine = DuckDbEngine::new(self.engine.clone());
+        let mut engine =
+            DuckDbEngine::new(self.engine.clone()).rebuild_timeout(self.rebuild_timeout);
         if let Some(every) = self.ship_every {
             engine = engine.ship_every(every);
         }

@@ -253,7 +253,8 @@ Autumn 0.11 gives fleet seams: `FleetEngine`, `FleetLifecycle`, `resolve` and `r
 
 - A lifecycle hook that waits can block the SQLite fleet.
 - Two fleets on one ownership store end the leases of each other.
-- A file opened by FleetDuckDb for a tenant with no source gets an empty rebuild.
+- `FleetDuckDb` can open a file for a tenant with no source. The rebuild hooks then make an empty file. Countermeasure: let only known tenants reach the extractor.
+- At shutdown, Autumn releases the slots before the sidecar closes its files. The sidecar fence closes them within one second.
 
 **Yellow hat (benefits).**
 
@@ -278,7 +279,11 @@ Autumn 0.11 gives fleet seams: `FleetEngine`, `FleetLifecycle`, `resolve` and `r
 - `DuckDbEngine` uses `ShipMode::Rebuild` by default. `ship_every` selects `Generations`.
 - `DuckDbEngine::on_rebuild` adds a hook. It runs on a new file and on `FleetEngine::rebuild`.
 - `DuckDbFleetPlugin::sidecar_of::<E>()` follows the fleet of engine `E`. It shares the ownership. It never claims.
-- The sidecar always creates a missing file.
+- The sidecar always creates a missing file, on the first `FleetDuckDb` use.
+- The sidecar `on_open` uses a background open. It makes no file, so a sweep of the primary stays cheap.
+- `release` deletes the sidecar file: a restore or a new owner makes the derived data stale.
+- The tasks of one key run in order. A late open never follows a delete.
+- A build uses a staging file. A failed build keeps the old file.
 - `instance_defaults()`: `threads = 1`, `memory_limit = "256MiB"`, `max_connections = 4`.
 - `resident_bytes` is `memory_limit` in bytes. The `resident_bytes` key overrides it.
 - `FleetDuckDb::for_key` returns `DuckDbError`. `DuckDbError::Fleet` holds the `FleetError`.
@@ -289,4 +294,15 @@ Autumn 0.11 gives fleet seams: `FleetEngine`, `FleetLifecycle`, `resolve` and `r
 2. `error`: `Fleet` keeps the status, hides the detail and converts to an `AutumnError` with the status.
 3. `fleet` engine: `Rebuild` by default, the defaults, the resident bytes, the rebuild hook and `rebuild`.
 4. `fleet` conformance: the kit passes in `Rebuild` mode, with a rebuild restore, and in `Generations` mode.
-5. `fleet` sidecar: two tenants are isolated, a non-owner gets 421, a delete removes the file, the budget closes an idle file, a missing file is rebuilt.
+5. `fleet` sidecar: two tenants are isolated. A non-owner gets 421. A delete removes the file. The budget closes an idle file. A rebuild fills a missing file.
+
+### Review
+
+Four review agents read the fleet change. Each agent had one angle. Each fix got a test first.
+
+| Angle | Main findings |
+|-------|---------------|
+| Correctness and concurrency | A restore or a new owner of the primary left a stale sidecar file. A crash during a build left a partial file. `rebuild` deleted the old file before the new file was ready. Sidecar tasks of one key ran in any order. A background primary open made sidecar files. |
+| Security and rules | The rebuild hooks had no deadline. `read_stamp` opened DuckDB with the default extension flags. A stamp that could not be read became 0. A memory limit of 0 bytes escaped the budget. A very large `ship_every_secs` panics in Autumn. |
+| API and documentation | The `Retry-After` text, the CHANGELOG breaking changes and some ASD-STE100 sentences needed fixes. |
+| Test quality | Some asserts passed for the wrong reason. The plugin startup hook and the ownership path had no test. |

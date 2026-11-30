@@ -10,7 +10,7 @@
 //!   All other errors give 500.
 //! - A write conflict is retryable. A timeout is not: the query can have changed data before the interrupt.
 //! - A fleet error (feature `fleet`) keeps the Autumn fleet status, for example 421 for a non-owner.
-//!   [`DuckDbError::into_autumn`] gives the same `AutumnError` as Autumn core, with `Retry-After`.
+//!   [`DuckDbError::into_autumn`] gives the Autumn core error. A clone of the error loses the `Retry-After` header.
 
 use std::time::Duration;
 
