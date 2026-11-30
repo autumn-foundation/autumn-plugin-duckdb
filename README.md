@@ -338,16 +338,17 @@ What the sink does:
 - Each row has `_autumn_tenant`. A tenant member gives its id. A slot member gives the `tenant_id` column of the row, or `NULL`. So the sink takes slot fleets.
 - After each load, the sink deletes each key under `<prefix>/manifests/` and `<prefix>/data/` that no current manifest names. Use one loader for each prefix. Use another prefix for `as_of` loads.
 - A manifest of a newer version stops `open`, so an old build does not delete a new lake.
+- The sink skips a manifest that names a key of another member or state. The next load deletes it.
 - A destination failure fails the load. A member failure is an `Ingest` error: `skip_failed_tenants` skips it.
 - The export has no deadline. It runs on the blocking thread of the core load.
 
 Queries:
 
 - `ParquetLake::query` gives a `DuckDbQuery`. The deadline, the interrupt, the row limit, the byte limit and `memory_limit` of the `DuckDbConfig` apply.
-- Each table is a view. The first column is `_autumn_tenant`. The table `_autumn_lake_tenants` lists the members. `ParquetLake::members` gives the same list.
+- Each table is a view. The first column is `_autumn_tenant`. The table `_autumn_lake_tenants` lists the members, with the columns of the core table and then `member`. `ParquetLake::members` gives the same list.
 - Send one query: `SELECT`, `WITH`, `VALUES` or `FROM`. The lake puts it in a subquery, so it cannot write files or change settings. Do not end the SQL with a comment after a `;`.
 - The sink turns off external access and locks the configuration. It downloads the files into a scratch directory with mode `0700`. `allowed_directories` names only that directory. `read_in_place(root)` reads the files of a `FileDestination` at `root` with no copy.
-- `outside_root(root)` refuses a scratch directory under the fleet root, as the core lake does.
+- `outside_root(root)` refuses a scratch directory under the fleet root, as the core lake does. It does not check a `read_in_place` root.
 - Nulls sort first on `ASC`, as in SQLite. Set `default_null_order` in `settings` to change it.
 - The last `ParquetLake` clone and its last call remove the scratch directory, on the thread that drops them.
 

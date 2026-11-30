@@ -439,6 +439,18 @@ Four review agents read the lake change. Each agent had one angle. Each fix got 
 - The lake sets `default_null_order` to the SQLite order.
 - `outside_root`, `prefix`, `ParquetLake::members` and the table `_autumn_lake_tenants`.
 
+### Second review
+
+One agent checked the fixes. It confirmed them and found smaller gaps. Each fix got a test first.
+
+- A manifest must name the exact keys of its member and state. A manifest of acme cannot name a file of globex.
+- The version check reads each key under `manifests/`, not only `.json` keys.
+- A failed export deletes each key that it wrote, also a key that a held manifest names.
+- The glob check reads the scratch path as given. A canonical Windows path starts with `\\?\`.
+- `_autumn_lake_tenants` has the columns of the core table first, with the core time text.
+- A user `null_order` or `default_null_order` wins.
+- The VARCHAR appender casts the slot tenant, as each other value.
+
 ### Known limits
 
 - A column that mixes integers and reals is `DOUBLE`. A whole number reads as a real, and an integer above 2^53 loses precision.

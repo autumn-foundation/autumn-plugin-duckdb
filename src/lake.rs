@@ -15,12 +15,12 @@
 //!
 //! - Keys and types follow `crate::catalog`. The sink writes only under its own prefix.
 //!   No DuckLake and no catalog database: the manifests are the catalog.
-//! - `open` reads each manifest. It skips a manifest that does not parse, has an older version,
-//!   or names a key outside its member or the prefix. A newer version stops `open`.
+//! - `open` reads each key under `<prefix>/manifests/`. A newer version stops `open`. It skips a manifest
+//!   that does not parse, has an older version, or names a key that is not the key of its member and state.
 //! - `has` is `true` when a manifest holds the same [`LakeGeneration`] and each of its data keys exists.
 //!   So a load exports only changed members, and a lost file is exported again.
 //! - `add` reads each app table of the restored file: not `sqlite_*`, `_autumn_*` or `__diesel*`, and no view.
-//!   It writes one Parquet file per table, then the manifest. On failure, it deletes the keys that it wrote.
+//!   It writes one Parquet file per table, then the manifest. On failure, it deletes each key that it wrote.
 //!   A member failure gives [`LakeError::Ingest`] or [`LakeError::ReservedColumn`]: core can skip it.
 //!   A destination failure gives [`LakeError::Destination`]: it fails the load.
 //! - Each row has `_autumn_tenant`. A tenant member gives its id. A slot member gives the text of the
@@ -32,7 +32,8 @@
 //!   [`ParquetLakeSink::read_in_place`]. Then it opens an in-memory DuckDB with one view per table and the
 //!   table `_autumn_lake_tenants`. `allowed_directories` names that directory only.
 //! - The sink turns off external access and locks the configuration. Nulls sort first on `ASC`, as in SQLite,
-//!   unless `settings` sets `default_null_order`.
+//!   unless `settings` sets `default_null_order` or `null_order`.
+//! - [`ParquetLakeSink::outside_root`] checks the scratch directories. It does not check a `read_in_place` root.
 //! - [`ParquetLake::query`] runs one query through [`DuckDb`]: the deadline, the interrupt, the row limit,
 //!   the byte limit and `memory_limit` apply. The SQL becomes a subquery, so it cannot write files.
 //! - The export has no deadline. It runs on the blocking thread of the core load.
@@ -217,16 +218,21 @@ impl ParquetLakeSink {
             LakeError::Scratch(format!("{}: {detail}", path.display()))
         };
         let parent = self.scratch.clone().unwrap_or_else(std::env::temp_dir);
-        let parent = parent
+        // The glob check reads the path as given: a canonical Windows path starts with `\\?\`.
+        check_glob(&parent)?;
+        let canonical = parent
             .canonicalize()
             .map_err(|error| scratch(&parent, &error))?;
         if let Some(root) = self
             .root
             .as_deref()
             .and_then(|root| root.canonicalize().ok())
-            && parent.starts_with(&root)
+            && canonical.starts_with(&root)
         {
-            return Err(LakeError::UnderRoot { path: parent, root });
+            return Err(LakeError::UnderRoot {
+                path: canonical,
+                root,
+            });
         }
         let mut builder = tempfile::Builder::new();
         builder.prefix(prefix);
@@ -235,11 +241,9 @@ impl ParquetLakeSink {
             use std::os::unix::fs::PermissionsExt as _;
             builder.permissions(std::fs::Permissions::from_mode(0o700));
         }
-        let dir = builder
+        builder
             .tempdir_in(&parent)
-            .map_err(|error| scratch(&parent, &error))?;
-        check_glob(dir.path())?;
-        Ok(dir)
+            .map_err(|error| scratch(&parent, &error))
     }
 
     /// The export database. The first call opens it.
@@ -404,17 +408,9 @@ impl LakeSink for ParquetLakeSink {
                 Ok(())
             }
             Err(error) => {
-                // Leave no part of the member. A key that a held manifest names stays.
-                let held: BTreeSet<&str> = self
-                    .held
-                    .values()
-                    .flatten()
-                    .flat_map(|(key, manifest)| {
-                        std::iter::once(key.as_str())
-                            .chain(manifest.tables.iter().map(|table| table.key.as_str()))
-                    })
-                    .collect();
-                for key in written.iter().filter(|key| !held.contains(key.as_str())) {
+                // Leave no part of the member. A held manifest that names a deleted key is not
+                // kept: the next `open` sees that the key is gone.
+                for key in &written {
                     let _ = self.destination.delete(key);
                 }
                 Err(error)
@@ -502,10 +498,14 @@ impl LakeSink for ParquetLakeSink {
         });
         let keep = owner.map(|dir| Arc::new(dir) as Keep);
         let mut config = scoped_config(&self.config, &dir);
-        config
-            .settings
-            .entry("default_null_order".to_owned())
-            .or_insert_with(|| NULL_ORDER.to_owned());
+        if !["default_null_order", "null_order"]
+            .iter()
+            .any(|key| config.settings.contains_key(*key))
+        {
+            config
+                .settings
+                .insert("default_null_order".to_owned(), NULL_ORDER.to_owned());
+        }
         let db = DuckDb::open_blocking(config, &[setup], Arc::default(), keep)
             .map_err(|error| LakeError::Query(error.to_string()))?;
         Ok(ParquetLake {
@@ -555,8 +555,8 @@ fn check_glob(path: &Path) -> Result<(), LakeError> {
 /// Makes the members table and fills it with bound values.
 fn members_table(conn: &Connection, members: &[ParquetMember]) -> duckdb::Result<()> {
     conn.execute_batch(&format!(
-        "CREATE TABLE {} (tenant VARCHAR, member VARCHAR, generation VARCHAR, \
-         effective VARCHAR, effective_ms BIGINT)",
+        "CREATE TABLE {} (tenant VARCHAR, generation VARCHAR, effective VARCHAR, \
+         effective_ms BIGINT, member VARCHAR)",
         quote_ident(MEMBERS_TABLE)
     ))?;
     let mut insert = conn.prepare(&format!(
@@ -566,10 +566,10 @@ fn members_table(conn: &Connection, members: &[ParquetMember]) -> duckdb::Result
     for member in members {
         insert.execute(duckdb::params![
             member.tenant,
-            member.name,
             member.generation.id,
-            member.generation.effective.to_string(),
+            autumn_web::time::compat::rfc3339(member.generation.effective),
             member.generation.effective.as_millisecond(),
+            member.name,
         ])?;
     }
     Ok(())
@@ -600,10 +600,8 @@ fn read_catalog(destination: &dyn ReplicaDestination, prefix: &str) -> Result<Ca
         .list(&format!("{prefix}/manifests/"))
         .map_err(failed)?;
     let mut held: BTreeMap<String, Vec<(String, Manifest)>> = BTreeMap::new();
-    for key in keys
-        .into_iter()
-        .filter(|key| Path::new(key).extension().is_some_and(|ext| ext == "json"))
-    {
+    // Each key, not only `.json`: a newer layout also stops an older build.
+    for key in keys {
         let body = destination.get(&key).map_err(failed)?;
         if let Ok(Versioned { version }) = serde_json::from_slice(&body)
             && version > MANIFEST_VERSION
@@ -629,16 +627,16 @@ fn read_catalog(destination: &dyn ReplicaDestination, prefix: &str) -> Result<Ca
     Ok((held, present))
 }
 
-/// Returns `true` when the manifest at `key` names its own member and only data keys of the prefix.
+/// Returns `true` when the manifest sits at the key of its member and state, and names only the
+/// data keys of its member and state.
 fn names_own_keys(prefix: &str, key: &str, manifest: &Manifest) -> bool {
-    let data = format!("{prefix}/data/");
-    catalog::member_dir_of(&manifest.member)
-        .is_some_and(|dir| key.starts_with(&format!("{prefix}/manifests/{dir}/")))
-        && manifest.tables.iter().all(|table| {
-            table.key.starts_with(&data)
-                && !has_glob(&table.key)
-                && autumn_web::replication::destination::validate_key(&table.key).is_ok()
-        })
+    let generation = &manifest.generation;
+    catalog::key_of(&manifest.member).is_some_and(|member| {
+        catalog::manifest_key(prefix, &member, generation) == key
+            && manifest.tables.iter().all(|table| {
+                catalog::data_key(prefix, &table.name, &member, generation) == table.key
+            })
+    })
 }
 
 // ── SQLite source ───────────────────────────────────────────────────────────
@@ -806,7 +804,8 @@ fn stage(
                 .find(|column| column.name.eq_ignore_ascii_case(SLOT_TENANT_COLUMN))
                 .map_or_else(
                     || "NULL".to_owned(),
-                    |column| format!("CAST({} AS TEXT)", quote_ident(&column.name)),
+                    // The VARCHAR appender casts it, as each other value.
+                    |column| quote_ident(&column.name),
                 ),
         ),
     };

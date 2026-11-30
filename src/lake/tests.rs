@@ -30,6 +30,7 @@ struct Recording {
     inner: FileDestination,
     puts: Mutex<Vec<String>>,
     refuse_deletes: std::sync::atomic::AtomicBool,
+    refuse_manifests: std::sync::atomic::AtomicBool,
 }
 
 impl Recording {
@@ -65,7 +66,18 @@ impl ReplicaDestination for Recording {
     }
     fn put(&self, key: &str, body: &[u8]) -> Result<(), DestinationError> {
         self.puts.lock().unwrap().push(key.to_owned());
-        self.inner.put(key, body)
+        // The object lands, but the put reports a failure, as after a remote timeout.
+        let stored = self.inner.put(key, body);
+        if key.contains("/manifests/")
+            && self
+                .refuse_manifests
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(DestinationError::Rejected {
+                detail: "the manifest put timed out".to_owned(),
+            });
+        }
+        stored
     }
     fn put_file(&self, key: &str, path: &FsPath) -> Result<(), DestinationError> {
         self.puts.lock().unwrap().push(key.to_owned());
@@ -131,6 +143,7 @@ fn host(mode: FleetMode, retention: Duration) -> Host {
         inner: FileDestination::new(tmp.path().join("replicas")).unwrap(),
         puts: Mutex::new(Vec::new()),
         refuse_deletes: std::sync::atomic::AtomicBool::new(false),
+        refuse_manifests: std::sync::atomic::AtomicBool::new(false),
     });
     let control = autumn_web::db::create_pool(&DatabaseConfig {
         url: Some(format!(
@@ -393,6 +406,35 @@ async fn the_files_follow_the_layout() {
     assert_eq!(rows[0][0], Cell::Text("acme".to_owned()));
     assert_eq!(rows[0][1], Cell::Text("tenant:acme".to_owned()));
     assert_eq!(rows[0][2], Cell::Bool(true));
+    // The columns of core come first, in the order of core.
+    let columns: Vec<String> = load
+        .lake
+        .query("SELECT * FROM _autumn_lake_tenants")
+        .fetch()
+        .await
+        .unwrap()[0]
+        .columns()
+        .to_vec();
+    assert_eq!(
+        columns,
+        [
+            "tenant",
+            "generation",
+            "effective",
+            "effective_ms",
+            "member"
+        ]
+    );
+    let effective: String = load
+        .lake
+        .query("SELECT effective FROM _autumn_lake_tenants ORDER BY member LIMIT 1")
+        .fetch_one_as()
+        .await
+        .unwrap();
+    assert_eq!(
+        effective,
+        autumn_web::time::compat::rfc3339(load.lake.members()[0].generation.effective)
+    );
     drop(load);
 }
 
@@ -947,8 +989,23 @@ async fn a_manifest_that_points_outside_the_lake_is_ignored() {
     three_tenants(&host).await;
     host.load().await;
     let key = host.lake_keys("manifests").remove(0);
+    let globex = host
+        .lake_keys("data")
+        .into_iter()
+        .find(|key| key.contains("_autumn_tenant=globex"))
+        .unwrap();
     for (field, value) in [
         ("member", serde_json::json!("tenant:globex")),
+        // A key of the lake, but of another member.
+        (
+            "tables",
+            serde_json::json!([{
+                "name": "notes",
+                "key": globex,
+                "rows": 1,
+                "columns": []
+            }]),
+        ),
         (
             "tables",
             serde_json::json!([{
@@ -1095,4 +1152,50 @@ async fn framework_tables_and_views_are_not_loaded() {
     .await;
     let load = host.load().await;
     assert_eq!(load.lake.tables(), ["notes"]);
+}
+
+#[tokio::test]
+async fn a_failed_export_deletes_each_key_it_wrote() {
+    let host = host(FleetMode::Tenant, Duration::ZERO);
+    three_tenants(&host).await;
+    host.load().await;
+    // A lost file: acme is exported again, to the same keys as its held manifest.
+    let lost = host
+        .lake_keys("data")
+        .into_iter()
+        .find(|key| key.contains("/notes/_autumn_tenant=acme/"))
+        .unwrap();
+    host.recording.delete(&lost).unwrap();
+    host.recording
+        .refuse_manifests
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let error = host.lake().load(host.sink().await).await.unwrap_err();
+    assert!(matches!(error, LakeError::Destination(_)), "{error}");
+    // No key of acme stays: not the data files, and not the manifest that the failed put stored.
+    let keys = [host.lake_keys("data"), host.lake_keys("manifests")].concat();
+    assert!(keys.iter().all(|key| !key.contains("acme")), "{keys:?}");
+
+    host.recording
+        .refuse_manifests
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let load = host.load().await;
+    assert_eq!(parquet_rows(&load.lake, MATCHES[0]).await, [[Cell::Int(6)]]);
+}
+
+#[tokio::test]
+async fn a_user_null_order_wins() {
+    let host = host(FleetMode::Tenant, Duration::ZERO);
+    three_tenants(&host).await;
+    let mut config = DuckDbConfig::default();
+    config
+        .settings
+        .insert("default_null_order".to_owned(), "nulls_last".to_owned());
+    let sink = host.sink().await.with_config(config).unwrap();
+    let lake = host.lake().load(sink).await.unwrap().lake;
+    let first: Option<i64> = lake
+        .query("SELECT n FROM notes ORDER BY n LIMIT 1")
+        .fetch_one_as()
+        .await
+        .unwrap();
+    assert_eq!(first, Some(1));
 }

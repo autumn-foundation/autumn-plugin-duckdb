@@ -61,9 +61,11 @@ fn a_member_dir_names_the_kind_and_the_member() {
 }
 
 #[test]
-fn a_member_dir_comes_from_a_member_name() {
-    assert_eq!(member_dir_of("tenant:acme").as_deref(), Some("tenant/acme"));
-    assert_eq!(member_dir_of("slot:00042").as_deref(), Some("slot/00042"));
+fn a_key_comes_from_a_member_name() {
+    for name in ["tenant:acme", "slot:00042"] {
+        assert_eq!(key_of(name).unwrap().name(), name);
+    }
+    assert_eq!(member_dir(&key_of("tenant:acme").unwrap()), "tenant/acme");
     for bad in [
         "acme",
         "tenant:",
@@ -72,7 +74,7 @@ fn a_member_dir_comes_from_a_member_name() {
         "slot:9999999",
         "other:x",
     ] {
-        assert_eq!(member_dir_of(bad), None, "{bad}");
+        assert!(key_of(bad).is_none(), "{bad}");
     }
 }
 

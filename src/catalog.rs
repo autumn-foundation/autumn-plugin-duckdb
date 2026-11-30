@@ -12,7 +12,8 @@
 //! - [`data_key`] is `<prefix>/data/<table>/<partition>/_autumn_date=<date>/<state>.parquet`.
 //!   The table segment uses the ASCII lower case name. The partition is `_autumn_tenant=<id>`,
 //!   or `_autumn_slot=<NNNNN>` for a slot. The date is the UTC date of the effective time.
-//! - [`member_dir_of`] gives the member directory of a member name, or `None` for a bad name.
+//! - [`key_of`] gives the key of a member name, for example `tenant:acme`. `None` for a name that is not
+//!   the exact name of its key.
 //! - [`check_prefix`] removes trailing `/`. It refuses a key that the destination refuses,
 //!   a prefix with a `fleet` segment, the staging mark `.tmp-` and the glob characters `*?[{`.
 //! - [`has_glob`] is `true` for a path with `*`, `?`, `[` or `{`. DuckDB expands them in a file list.
@@ -201,17 +202,16 @@ pub(crate) fn member_dir(key: &FleetDbKey) -> String {
     }
 }
 
-/// The directory of a member name, for example `tenant:acme`. `None` for a bad name.
-pub(crate) fn member_dir_of(name: &str) -> Option<String> {
+/// The key of a member name. See the module contract.
+///
+/// The routing slot of a tenant key is 0. No key or path here uses it.
+pub(crate) fn key_of(name: &str) -> Option<FleetDbKey> {
     use autumn_web::fleet_layout::{ParsedDbName, parse_db_name};
-    match parse_db_name(name).ok()? {
-        ParsedDbName::Tenant(id) => Some(format!("tenant/{}", segment(id.as_str()))),
-        ParsedDbName::Slot(slot) => {
-            let dir = format!("slot/{slot:05}");
-            // Only the five-digit form names a slot.
-            (name.strip_prefix("slot:") == Some(&dir[5..])).then_some(dir)
-        }
-    }
+    let key = match parse_db_name(name).ok()? {
+        ParsedDbName::Tenant(id) => FleetDbKey::Tenant { id, slot: 0 },
+        ParsedDbName::Slot(slot) => FleetDbKey::slot(slot).ok()?,
+    };
+    (key.name() == name).then_some(key)
 }
 
 /// Returns `true` when `path` has a character that DuckDB expands in a file list.
