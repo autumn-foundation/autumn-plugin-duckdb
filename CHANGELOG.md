@@ -1,5 +1,45 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- A DuckDB fleet can be a sidecar of another fleet, for example the SQLite
+  fleet: `DuckDbFleetPlugin::sidecar_of` and `attach_sidecar`. The DuckDB
+  file follows the keys and the slot ownership of that fleet. A delete of the
+  primary database deletes the DuckDB file.
+- `DuckDbEngine::on_rebuild` and `DuckDbFleetPlugin::on_rebuild`: hooks that
+  fill a new file from the tenant source. `FleetEngine::rebuild` runs them.
+- `spawn_sidecar_fence`: it closes the sidecar files of lost slots.
+- `DuckDbError::Fleet`, `FleetFailure` and `From<FleetError> for
+  DuckDbError`: a fleet error keeps its HTTP status, for example 421 for a
+  non-owner. `is_retryable` is `true` for a full fleet.
+- `instance_defaults`, `DEFAULT_THREADS`, `DEFAULT_MEMORY_LIMIT`,
+  `DEFAULT_MAX_CONNECTIONS` and `DEFAULT_REBUILD_TIMEOUT`.
+- `DuckDbEngine::rebuild_timeout`, and the `ship_mode` and
+  `rebuild_timeout_secs` keys of `[duckdb_fleet]`.
+
+### Changed
+
+- **Breaking:** The default ship mode of `DuckDbEngine` is
+  `ShipMode::Rebuild`. Set `ship_mode = "generations"` (or call
+  `ship_every`) to ship generations. `ship_every_secs` needs
+  `ship_mode = "generations"`.
+- **Breaking:** `FleetDuckDb::for_key` returns `DuckDbError`.
+  `DuckDbFleetConfig::ship_every` and `resident_bytes` are `Option`s.
+- **Breaking:** Each fleet database gets one thread,
+  `memory_limit = "256MiB"` and four connections, unless
+  `[duckdb_fleet.engine]` sets them. This can lower the throughput.
+- **Breaking:** The default file name is `{bucket}/{tenant}.duckdb` (or
+  `{bucket}/slot-{slot}.duckdb`). A fleet with no `path` does not find its
+  old `.db` files. Set `path` to keep them.
+- **Breaking:** `DuckDbEngine::new` reads the resident bytes from
+  `memory_limit`. `validate` needs `resident_bytes` when
+  `engine.memory_limit` is not a size above 0. `ship_every_secs` is 1 to
+  86400.
+- A new fleet file comes from a staging file. The path never holds a
+  partial file.
+
 ## [0.4.0] - 2026-11-20
 
 ### Changed
