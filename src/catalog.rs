@@ -12,8 +12,10 @@
 //! - [`data_key`] is `<prefix>/data/<table>/<partition>/_autumn_date=<date>/<state>.parquet`.
 //!   The table segment uses the ASCII lower case name. The partition is `_autumn_tenant=<id>`,
 //!   or `_autumn_slot=<NNNNN>` for a slot. The date is the UTC date of the effective time.
+//! - [`member_dir_of`] gives the member directory of a member name, or `None` for a bad name.
 //! - [`check_prefix`] removes trailing `/`. It refuses a key that the destination refuses,
-//!   and a prefix with a `fleet` segment.
+//!   a prefix with a `fleet` segment, the staging mark `.tmp-` and the glob characters `*?[{`.
+//! - [`has_glob`] is `true` for a path with `*`, `?`, `[` or `{`. DuckDB expands them in a file list.
 //!
 //! Types:
 //!
@@ -23,8 +25,8 @@
 //!   Each other pair gives `VARCHAR`.
 //! - [`file_type`] joins the classes of one column. With no value, it gives no type.
 //! - [`affinity_type`] follows the SQLite affinity rules: `INT` gives `BIGINT`. `CHAR`, `CLOB` or `TEXT`
-//!   gives `VARCHAR`. `BLOB` or no type gives `BLOB`. `REAL`, `FLOA` or `DOUBLE` gives `DOUBLE`.
-//!   Each other declared type gives `DOUBLE`.
+//!   gives `VARCHAR`. `BLOB` gives `BLOB`. `REAL`, `FLOA` or `DOUB` gives `DOUBLE`.
+//!   No type and each other declared type give `VARCHAR`: such a column can hold each class.
 //! - A column with no type is `VARCHAR` in the file, because `VARCHAR` casts to each type.
 //!
 //! Views:
@@ -121,11 +123,13 @@ pub(crate) fn affinity_type(declared: &str) -> LakeType {
         LakeType::BigInt
     } else if has("CHAR") || has("CLOB") || has("TEXT") {
         LakeType::Varchar
-    } else if has("BLOB") || upper.trim().is_empty() {
+    } else if has("BLOB") {
         LakeType::Blob
-    } else {
-        // REAL, FLOA, DOUB and NUMERIC affinity.
+    } else if has("REAL") || has("FLOA") || has("DOUB") {
         LakeType::Double
+    } else {
+        // No type and NUMERIC affinity.
+        LakeType::Varchar
     }
 }
 
@@ -197,6 +201,24 @@ pub(crate) fn member_dir(key: &FleetDbKey) -> String {
     }
 }
 
+/// The directory of a member name, for example `tenant:acme`. `None` for a bad name.
+pub(crate) fn member_dir_of(name: &str) -> Option<String> {
+    use autumn_web::fleet_layout::{ParsedDbName, parse_db_name};
+    match parse_db_name(name).ok()? {
+        ParsedDbName::Tenant(id) => Some(format!("tenant/{}", segment(id.as_str()))),
+        ParsedDbName::Slot(slot) => {
+            let dir = format!("slot/{slot:05}");
+            // Only the five-digit form names a slot.
+            (name.strip_prefix("slot:") == Some(&dir[5..])).then_some(dir)
+        }
+    }
+}
+
+/// Returns `true` when `path` has a character that DuckDB expands in a file list.
+pub(crate) fn has_glob(path: &str) -> bool {
+    path.contains(['*', '?', '[', '{'])
+}
+
 /// The name of a replica state.
 pub(crate) fn state(generation: &LakeGeneration) -> String {
     let id = segment(&generation.id);
@@ -246,6 +268,11 @@ pub(crate) fn check_prefix(prefix: &str) -> Result<String, String> {
     if prefix.split('/').any(|part| part == "fleet") {
         return Err(format!(
             "lake prefix {prefix:?} has a `fleet` segment; core lists `<base>/fleet/`"
+        ));
+    }
+    if prefix.contains(".tmp-") || has_glob(prefix) {
+        return Err(format!(
+            "lake prefix {prefix:?} has `.tmp-` or a glob character"
         ));
     }
     Ok(prefix.to_owned())

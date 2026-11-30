@@ -32,7 +32,7 @@ use crate::config::{AccessMode, DuckDbConfig};
 use crate::error::DuckDbError;
 use crate::metrics::{Metrics, Outcome};
 use crate::param::Param;
-use crate::pool::{self, Pool, Setup};
+use crate::pool::{self, Keep, Pool, Setup};
 use crate::statement;
 use crate::value::{Row, Value, shape_of};
 
@@ -61,8 +61,6 @@ struct Inner {
     shutdown_done: OnceCell<()>,
     open: Mutex<HashMap<u64, Arc<Ticket>>>,
     next_id: AtomicU64,
-    /// A value that lives as long as the handle, for example the files that views read.
-    _keep: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 /// Why the plugin cancelled a call.
@@ -243,25 +241,24 @@ impl DuckDb {
 
     /// Opens the database on the calling thread. It blocks.
     ///
-    /// The handle keeps `keep` until the last clone drops.
+    /// The pool keeps `keep` until the last clone and the last call end.
     pub(crate) fn open_blocking(
         config: DuckDbConfig,
         setups: &[Setup],
         metrics: Arc<Metrics>,
-        keep: Option<Arc<dyn std::any::Any + Send + Sync>>,
+        keep: Option<Keep>,
     ) -> Result<Self, DuckDbError> {
         config.validate()?;
         let root = pool::open(&config, setups)?;
         Ok(Self {
             inner: Arc::new(Inner {
-                pool: Pool::new(root, config.max_connections),
+                pool: Pool::new(root, config.max_connections, keep),
                 config,
                 metrics,
                 shutting_down: AtomicBool::new(false),
                 shutdown_done: OnceCell::new(),
                 open: Mutex::new(HashMap::new()),
                 next_id: AtomicU64::new(0),
-                _keep: keep,
             }),
         })
     }

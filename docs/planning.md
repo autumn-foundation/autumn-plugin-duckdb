@@ -415,3 +415,32 @@ Autumn 0.11 gives the `LakeSink` seam. Core lists the replicas, applies the tomb
 4. `lake`: a deleted tenant and a purged tenant leave the lake and the destination.
 5. `lake`: a slot fleet loads. Mixed types and all-`NULL` columns query.
 6. `lake`: the deadline, the row limit and the file access rules apply to lake queries.
+
+### Review
+
+Four review agents read the lake change. Each agent had one angle. Each fix got a test first.
+
+| Angle | Main findings |
+|-------|---------------|
+| Correctness and crash safety | `has` trusted a manifest with lost data files, so each later load failed. A failed manifest put could leave the manifest. A newer manifest version was deleted. The keep-alive did not cover an abandoned call. |
+| Security and rules | The scratch directories were not private. Manifest keys from the destination were trusted. `with_config` could turn external access on. Glob characters in a path changed the file list. |
+| Data semantics | An all-`NULL` column with NUMERIC affinity became `DOUBLE`, so a date compare failed. A mixed value got its text from SQLite in one member and from DuckDB across members. Nulls sorted last, not first as in SQLite. |
+| API, docs and tests | No `outside_root`, no member list and no `prefix`. Some docs did not match the code. Some tests passed for the wrong reason, and one shared a short timeout with ordinary reads. |
+
+### Changes after the review
+
+- `open` lists the data keys. `has` needs each data key of the manifest, so a lost file is exported again.
+- `add` deletes the manifest key after a failed put. A newer manifest version stops `open`.
+- `read_catalog` skips a manifest that names a key outside its member or the prefix.
+- The pool keeps the scratch directory. Each lease keeps the pool.
+- Scratch directories have mode `0700`. The sink turns off external access and locks the configuration. It refuses glob characters and `.tmp-`.
+- An all-`NULL` column takes `VARCHAR` unless its declared type is `INT`, `REAL`, `FLOA`, `DOUB` or `BLOB`.
+- The appender casts each value with the DuckDB rules, as the view does. So a value has one text form.
+- The lake sets `default_null_order` to the SQLite order.
+- `outside_root`, `prefix`, `ParquetLake::members` and the table `_autumn_lake_tenants`.
+
+### Known limits
+
+- A column that mixes integers and reals is `DOUBLE`. A whole number reads as a real, and an integer above 2^53 loses precision.
+- A mixed column is text. Core keeps the storage class of each value.
+- `-0.0` keeps its sign. Core gives `0.0`.

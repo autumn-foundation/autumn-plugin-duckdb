@@ -61,6 +61,30 @@ fn a_member_dir_names_the_kind_and_the_member() {
 }
 
 #[test]
+fn a_member_dir_comes_from_a_member_name() {
+    assert_eq!(member_dir_of("tenant:acme").as_deref(), Some("tenant/acme"));
+    assert_eq!(member_dir_of("slot:00042").as_deref(), Some("slot/00042"));
+    for bad in [
+        "acme",
+        "tenant:",
+        "tenant:../x",
+        "slot:42",
+        "slot:9999999",
+        "other:x",
+    ] {
+        assert_eq!(member_dir_of(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn a_glob_character_is_found() {
+    for path in ["/tmp/a*", "/tmp/a?", "/tmp/[a]", "/tmp/{a}"] {
+        assert!(has_glob(path), "{path}");
+    }
+    assert!(!has_glob("/tmp/autumn-parquet-lake-x1/data/a%20b"));
+}
+
+#[test]
 fn a_state_adds_the_wal_position() {
     assert_eq!(state(&generation("g-1", None)), "g-1");
     assert_eq!(state(&generation("g-1", Some((3, 17)))), "g-1.3.17");
@@ -118,6 +142,11 @@ fn a_prefix_is_checked() {
         "a:b",
         "app/prod/fleet",
         "fleet/x",
+        "a.tmp-1/b",
+        "a*b",
+        "a?b",
+        "a[1]",
+        "a{b,c}",
     ] {
         assert!(check_prefix(bad).is_err(), "{bad:?} must be refused");
     }
@@ -172,12 +201,14 @@ fn the_affinity_follows_sqlite() {
         ("Text", LakeType::Varchar),
         ("CLOB", LakeType::Varchar),
         ("BLOB", LakeType::Blob),
-        ("", LakeType::Blob),
         ("REAL", LakeType::Double),
         ("FLOAT", LakeType::Double),
         ("DOUBLE PRECISION", LakeType::Double),
-        ("NUMERIC", LakeType::Double),
-        ("BOOLEAN", LakeType::Double),
+        // No type and NUMERIC affinity hold any class. Text compares with each class.
+        ("", LakeType::Varchar),
+        ("NUMERIC", LakeType::Varchar),
+        ("BOOLEAN", LakeType::Varchar),
+        ("DATETIME", LakeType::Varchar),
         // `INT` wins over `CHAR`, as in SQLite.
         ("CHARINT", LakeType::BigInt),
     ] {
@@ -342,9 +373,13 @@ fn a_view_with_no_value_uses_the_declared_affinity() {
         &conn,
         &path,
         "acme",
-        "NULL::VARCHAR AS n, NULL::VARCHAR AS d",
+        "NULL::VARCHAR AS n, NULL::VARCHAR AS d, NULL::VARCHAR AS seen",
     );
-    let columns = [column("n", "INTEGER", None), column("d", "BLOB", None)];
+    let columns = [
+        column("n", "INTEGER", None),
+        column("d", "BLOB", None),
+        column("seen", "DATETIME", None),
+    ];
     conn.execute_batch(&view_sql("t", &[(path, &columns[..])]))
         .unwrap();
     let described = texts(&conn, "SELECT column_name, column_type FROM (DESCRIBE t)");
@@ -353,9 +388,16 @@ fn a_view_with_no_value_uses_the_declared_affinity() {
         [
             ["_autumn_tenant", "VARCHAR"],
             ["n", "BIGINT"],
-            ["d", "BLOB"]
+            ["d", "BLOB"],
+            ["seen", "VARCHAR"]
         ]
     );
+    // A date compares with an all-NULL date column.
+    let rows = texts(
+        &conn,
+        "SELECT CAST(count(*) AS VARCHAR) FROM t WHERE seen IS NULL OR seen > '2024-01-01'",
+    );
+    assert_eq!(rows, [["1"]]);
 }
 
 #[test]

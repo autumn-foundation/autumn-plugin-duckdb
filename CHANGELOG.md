@@ -9,7 +9,8 @@
   prefix, with one manifest per member and generation. A load exports only
   changed members. It takes slot fleets. `ParquetLake::query` runs DuckDB
   over the files with the plugin deadline, interrupt, limits and
-  `memory_limit`.
+  `memory_limit`. `ParquetLake::members` and the `_autumn_lake_tenants`
+  table list the members.
 - A DuckDB fleet can be a sidecar of another fleet, for example the SQLite
   fleet: `DuckDbFleetPlugin::sidecar_of` and `attach_sidecar`. The DuckDB
   file follows the keys and the slot ownership of that fleet. A delete of the

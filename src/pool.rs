@@ -14,6 +14,7 @@
 //!
 //! - A permit limits the connections in use to `max_connections`. [`Pool::acquire`] waits for a permit.
 //! - [`Permit::connect`] makes a new connection from the root connection. The lease keeps the permit.
+//! - A lease keeps the pool, so a value that the pool keeps lives until the last call ends.
 //! - A dropped lease closes its connection. DuckDB rolls back an open transaction.
 //!   So no session state, for example `USE` or a temp table, reaches the next call.
 //! - After [`Pool::close`], `acquire` fails.
@@ -102,7 +103,12 @@ pub(crate) struct Pool {
     root: Mutex<Option<Connection>>,
     permits: Arc<Semaphore>,
     size: usize,
+    /// A value that lives as long as the pool, for example the files that views read.
+    _keep: Option<Keep>,
 }
+
+/// A value that a pool keeps alive.
+pub(crate) type Keep = Arc<dyn std::any::Any + Send + Sync>;
 
 /// A right to open one connection.
 pub(crate) struct Permit {
@@ -114,15 +120,18 @@ pub(crate) struct Permit {
 pub(crate) struct Lease {
     conn: Connection,
     _permit: OwnedSemaphorePermit,
+    _pool: Arc<Pool>,
 }
 
 impl Pool {
     /// Makes a pool of `size` connections from `root`.
-    pub(crate) fn new(root: Connection, size: usize) -> Arc<Self> {
+    /// It keeps `keep` until the pool and its last lease drop.
+    pub(crate) fn new(root: Connection, size: usize, keep: Option<Keep>) -> Arc<Self> {
         Arc::new(Self {
             root: Mutex::new(Some(root)),
             permits: Arc::new(Semaphore::new(size)),
             size,
+            _keep: keep,
         })
     }
 
@@ -203,6 +212,7 @@ impl Permit {
         Ok(Lease {
             conn,
             _permit: self.permit,
+            _pool: self.pool,
         })
     }
 }

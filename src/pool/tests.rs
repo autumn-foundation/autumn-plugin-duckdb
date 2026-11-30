@@ -178,7 +178,7 @@ fn a_read_only_file_refuses_writes() {
 fn pool(size: usize) -> Arc<Pool> {
     let mut config = DuckDbConfig::default();
     config.lock_configuration = false;
-    Pool::new(open(&config, &[]).unwrap(), size)
+    Pool::new(open(&config, &[]).unwrap(), size, None)
 }
 
 async fn lease(pool: &Arc<Pool>) -> Lease {
@@ -257,7 +257,7 @@ fn checkpoint_runs_on_a_file() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = DuckDbConfig::default();
     config.path = dir.path().join("c.duckdb").to_str().unwrap().to_owned();
-    let pool = Pool::new(open(&config, &[]).unwrap(), 1);
+    let pool = Pool::new(open(&config, &[]).unwrap(), 1, None);
     pool.checkpoint().unwrap();
 }
 
@@ -282,4 +282,16 @@ fn setup_hooks_run_before_the_lock() {
     let set: Setup = Arc::new(|conn: &Connection| conn.execute_batch("SET default_order = 'desc'"));
     let conn = open(&DuckDbConfig::default(), &[set]).unwrap();
     assert_eq!(setting(&conn, "default_order"), "DESC");
+}
+
+#[tokio::test]
+async fn a_lease_keeps_what_the_pool_keeps() {
+    let keep: Keep = Arc::new(String::from("files"));
+    let weak = Arc::downgrade(&keep);
+    let pool = Pool::new(open(&DuckDbConfig::default(), &[]).unwrap(), 1, Some(keep));
+    let lease = pool.acquire().await.unwrap().connect().unwrap();
+    drop(pool);
+    assert!(weak.upgrade().is_some(), "the lease keeps the pool");
+    drop(lease);
+    assert!(weak.upgrade().is_none(), "the last lease frees it");
 }

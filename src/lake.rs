@@ -15,19 +15,27 @@
 //!
 //! - Keys and types follow `crate::catalog`. The sink writes only under its own prefix.
 //!   No DuckLake and no catalog database: the manifests are the catalog.
-//! - `has` is `true` when a manifest holds the same [`LakeGeneration`]. So a load exports only changed members.
-//! - `add` reads each app table of the restored file: not `sqlite_*`, `_autumn_*` or `__diesel*`.
-//!   It writes one Parquet file per table, then the manifest. On failure, it deletes the files that it wrote
-//!   and returns [`LakeError::Ingest`] or [`LakeError::ReservedColumn`].
+//! - `open` reads each manifest. It skips a manifest that does not parse, has an older version,
+//!   or names a key outside its member or the prefix. A newer version stops `open`.
+//! - `has` is `true` when a manifest holds the same [`LakeGeneration`] and each of its data keys exists.
+//!   So a load exports only changed members, and a lost file is exported again.
+//! - `add` reads each app table of the restored file: not `sqlite_*`, `_autumn_*` or `__diesel*`, and no view.
+//!   It writes one Parquet file per table, then the manifest. On failure, it deletes the keys that it wrote.
+//!   A member failure gives [`LakeError::Ingest`] or [`LakeError::ReservedColumn`]: core can skip it.
+//!   A destination failure gives [`LakeError::Destination`]: it fails the load.
 //! - Each row has `_autumn_tenant`. A tenant member gives its id. A slot member gives the text of the
 //!   `tenant_id` column of the row, or `NULL` when the table has no such column. So the sink takes slots.
-//! - `finish` deletes each manifest and data key that no current manifest names. A failed list or delete
-//!   fails the load. Use one loader for each prefix.
-//! - `finish` downloads the files into a private scratch directory, or reads them in place with
-//!   [`ParquetLakeSink::read_in_place`]. Then it opens an in-memory DuckDB with one view per table.
-//!   `allowed_directories` names that directory only. External access stays off by default.
+//! - Core applies the tombstone rule to each member. A tombstoned tenant in a slot database stays in the lake.
+//! - `finish` deletes each key under `<prefix>/manifests/` and `<prefix>/data/` that no current manifest names.
+//!   A failed list or delete fails the load. Use one loader for each prefix, and one prefix for `as_of` loads.
+//! - `finish` downloads the files into a scratch directory (mode `0700` on unix), or reads them in place with
+//!   [`ParquetLakeSink::read_in_place`]. Then it opens an in-memory DuckDB with one view per table and the
+//!   table `_autumn_lake_tenants`. `allowed_directories` names that directory only.
+//! - The sink turns off external access and locks the configuration. Nulls sort first on `ASC`, as in SQLite,
+//!   unless `settings` sets `default_null_order`.
 //! - [`ParquetLake::query`] runs one query through [`DuckDb`]: the deadline, the interrupt, the row limit,
 //!   the byte limit and `memory_limit` apply. The SQL becomes a subquery, so it cannot write files.
+//! - The export has no deadline. It runs on the blocking thread of the core load.
 //! - A `LakeError` holds the DuckDB error class, never the DuckDB message.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,19 +50,25 @@ use diesel::sqlite::{Sqlite, SqliteConnection, SqliteType};
 use duckdb::Connection;
 
 use crate::catalog::{
-    self, ColumnFile, LakeType, MANIFEST_VERSION, Manifest, TENANT_COLUMN, TableFile, quote_ident,
+    self, ColumnFile, MANIFEST_VERSION, Manifest, TENANT_COLUMN, TableFile, has_glob, quote_ident,
     quote_text,
 };
 use crate::client::{DuckDb, DuckDbQuery};
 use crate::config::{AccessMode, DuckDbConfig, IN_MEMORY};
 use crate::error::DuckDbError;
-use crate::pool::{self, Setup};
+use crate::pool::{self, Keep, Setup};
 
 /// The DuckDB table that holds the rows of one source table before the export.
 const STAGE: &str = "_autumn_stage";
 
 /// The column that names the tenant of a row in a slot database.
 const SLOT_TENANT_COLUMN: &str = "tenant_id";
+
+/// The DuckDB table with one row for each member of the lake. Core uses the same name.
+pub const MEMBERS_TABLE: &str = autumn_web::db::fleet_lake::MANIFEST_TABLE;
+
+/// The null order of the lake queries: the order of SQLite.
+const NULL_ORDER: &str = "nulls_first_on_asc_last_on_desc";
 
 /// Builds a [`ParquetLake`] from the members that core includes. See the module contract.
 ///
@@ -83,8 +97,12 @@ pub struct ParquetLakeSink {
     config: DuckDbConfig,
     scratch: Option<PathBuf>,
     in_place: Option<PathBuf>,
+    /// The fleet root. No scratch directory goes under it.
+    root: Option<PathBuf>,
     /// The manifests of the last load, by member name.
     held: BTreeMap<String, Vec<(String, Manifest)>>,
+    /// The data keys that exist at `open`.
+    present: BTreeSet<String>,
     /// The manifest of each member in this load, by member name.
     current: BTreeMap<String, (String, Manifest)>,
     /// The export database. The first `add` opens it.
@@ -112,17 +130,18 @@ impl ParquetLakeSink {
     /// Reads the catalog under `prefix` in `destination`.
     ///
     /// Do not use a prefix under `<base>/fleet/`. Core lists it.
-    /// The catalog skips a manifest that it cannot read. `finish` deletes it.
+    /// The catalog skips a manifest that does not parse or that names a bad key. `finish` deletes it.
     ///
     /// # Errors
     ///
-    /// [`LakeError::Destination`] for a bad prefix, or when the destination cannot be read.
+    /// [`LakeError::Destination`] for a bad prefix, a manifest of a newer version,
+    /// or when the destination cannot be read.
     pub async fn open(
         destination: Arc<dyn ReplicaDestination>,
         prefix: impl Into<String>,
     ) -> Result<Self, LakeError> {
         let prefix = catalog::check_prefix(&prefix.into()).map_err(LakeError::Destination)?;
-        let held = {
+        let (held, present) = {
             let destination = Arc::clone(&destination);
             let prefix = prefix.clone();
             tokio::task::spawn_blocking(move || read_catalog(destination.as_ref(), &prefix))
@@ -135,7 +154,9 @@ impl ParquetLakeSink {
             config: normalize(DuckDbConfig::default()),
             scratch: None,
             in_place: None,
+            root: None,
             held,
+            present,
             current: BTreeMap::new(),
             writer: None,
         })
@@ -143,11 +164,12 @@ impl ParquetLakeSink {
 
     /// Sets the DuckDB configuration of the export and the queries.
     ///
-    /// The sink uses an in-memory database. It sets `path`, `access_mode` and `allowed_directories`.
+    /// The sink uses an in-memory database. It sets `path`, `access_mode`, `allowed_directories`,
+    /// `checkpoint_on_shutdown`, `enable_external_access` and `lock_configuration`.
     ///
     /// # Errors
     ///
-    /// [`LakeError::Query`] when the configuration is not valid.
+    /// [`LakeError::Query`] when the configuration is not valid. Core has no configuration variant.
     pub fn with_config(mut self, config: DuckDbConfig) -> Result<Self, LakeError> {
         let config = normalize(config);
         config
@@ -175,13 +197,49 @@ impl ParquetLakeSink {
         self
     }
 
+    /// Refuses a scratch directory under `root`, the fleet root. A `root` that does not exist
+    /// refuses nothing.
+    #[must_use]
+    pub fn outside_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.root = Some(root.into());
+        self
+    }
+
+    /// The checked prefix of the lake keys.
+    #[must_use]
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
     /// A new private directory under the scratch parent.
     fn scratch_dir(&self, prefix: &str) -> Result<tempfile::TempDir, LakeError> {
+        let scratch = |path: &Path, detail: &dyn std::fmt::Display| {
+            LakeError::Scratch(format!("{}: {detail}", path.display()))
+        };
         let parent = self.scratch.clone().unwrap_or_else(std::env::temp_dir);
-        tempfile::Builder::new()
-            .prefix(prefix)
+        let parent = parent
+            .canonicalize()
+            .map_err(|error| scratch(&parent, &error))?;
+        if let Some(root) = self
+            .root
+            .as_deref()
+            .and_then(|root| root.canonicalize().ok())
+            && parent.starts_with(&root)
+        {
+            return Err(LakeError::UnderRoot { path: parent, root });
+        }
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(prefix);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let dir = builder
             .tempdir_in(&parent)
-            .map_err(|error| LakeError::Scratch(format!("{}: {error}", parent.display())))
+            .map_err(|error| scratch(&parent, &error))?;
+        check_glob(dir.path())?;
+        Ok(dir)
     }
 
     /// The export database. The first call opens it.
@@ -240,10 +298,10 @@ impl ParquetLakeSink {
             )
             .map_err(failed)?;
             let key = catalog::data_key(&prefix, table, member.key, member.generation);
+            written.push(key.clone());
             let put = destination.put_file(&key, &local);
             let _ = std::fs::remove_file(&local);
             put.map_err(|error| LakeError::Destination(error.to_string()))?;
-            written.push(key.clone());
             files.push(TableFile {
                 name: table.clone(),
                 key,
@@ -259,10 +317,11 @@ impl ParquetLakeSink {
         };
         let key = catalog::manifest_key(&prefix, member.key, member.generation);
         let body = serde_json::to_vec(&manifest).map_err(|error| failed(error.to_string()))?;
+        // A failed put can still store the object. So the cleanup deletes this key too.
+        written.push(key.clone());
         destination
             .put(&key, &body)
             .map_err(|error| LakeError::Destination(error.to_string()))?;
-        written.push(key.clone());
         Ok((key, manifest))
     }
 
@@ -298,6 +357,7 @@ impl ParquetLakeSink {
             .values()
             .flat_map(|(_, manifest)| manifest.tables.iter().map(|table| table.key.clone()));
         if let Some(root) = &self.in_place {
+            check_glob(root)?;
             let paths = keys.map(|key| (key.clone(), root.join(&key))).collect();
             return Ok(Local {
                 dir: root.join(&self.prefix),
@@ -364,9 +424,13 @@ impl LakeSink for ParquetLakeSink {
 
     fn has(&self, key: &FleetDbKey, generation: &LakeGeneration) -> bool {
         self.held.get(&key.name()).is_some_and(|manifests| {
-            manifests
-                .iter()
-                .any(|(_, manifest)| &manifest.generation == generation)
+            manifests.iter().any(|(_, manifest)| {
+                &manifest.generation == generation
+                    && manifest
+                        .tables
+                        .iter()
+                        .all(|table| self.present.contains(&table.key))
+            })
         })
     }
 
@@ -376,9 +440,13 @@ impl LakeSink for ParquetLakeSink {
             .held
             .get(&name)
             .and_then(|manifests| {
-                manifests
-                    .iter()
-                    .find(|(_, manifest)| &manifest.generation == generation)
+                manifests.iter().find(|(_, manifest)| {
+                    &manifest.generation == generation
+                        && manifest
+                            .tables
+                            .iter()
+                            .all(|table| self.present.contains(&table.key))
+                })
             })
             .cloned()
             .ok_or_else(|| LakeError::Ingest {
@@ -416,19 +484,36 @@ impl LakeSink for ParquetLakeSink {
             .map(|(name, files)| catalog::view_sql(name, files))
             .collect();
         let tables: Vec<String> = views.into_values().map(|(name, _)| name).collect();
+        let members: Vec<ParquetMember> = self
+            .current
+            .values()
+            .map(|(_, manifest)| ParquetMember {
+                tenant: manifest.member.strip_prefix("tenant:").map(str::to_owned),
+                name: manifest.member.clone(),
+                generation: manifest.generation.clone(),
+                rows: manifest.tables.iter().map(|table| table.rows).sum(),
+            })
+            .collect();
+        let rows = members.clone();
         let setup: Setup = Arc::new(move |conn: &Connection| {
             sql.iter()
-                .try_for_each(|statement| conn.execute_batch(statement))
+                .try_for_each(|statement| conn.execute_batch(statement))?;
+            members_table(conn, &rows)
         });
-        let keep = owner.map(|dir| Arc::new(dir) as Arc<dyn std::any::Any + Send + Sync>);
-        let db = DuckDb::open_blocking(
-            scoped_config(&self.config, &dir),
-            &[setup],
-            Arc::default(),
-            keep,
-        )
-        .map_err(|error| LakeError::Query(error.to_string()))?;
-        Ok(ParquetLake { db, tables, dir })
+        let keep = owner.map(|dir| Arc::new(dir) as Keep);
+        let mut config = scoped_config(&self.config, &dir);
+        config
+            .settings
+            .entry("default_null_order".to_owned())
+            .or_insert_with(|| NULL_ORDER.to_owned());
+        let db = DuckDb::open_blocking(config, &[setup], Arc::default(), keep)
+            .map_err(|error| LakeError::Query(error.to_string()))?;
+        Ok(ParquetLake {
+            db,
+            tables,
+            members,
+            dir,
+        })
     }
 }
 
@@ -451,7 +536,43 @@ fn normalize(mut config: DuckDbConfig) -> DuckDbConfig {
     config.access_mode = AccessMode::Automatic;
     config.allowed_directories = Vec::new();
     config.checkpoint_on_shutdown = false;
+    config.enable_external_access = false;
+    config.lock_configuration = true;
     config
+}
+
+/// Refuses a local path that DuckDB would expand as a glob.
+fn check_glob(path: &Path) -> Result<(), LakeError> {
+    if has_glob(&path.display().to_string()) {
+        return Err(LakeError::Scratch(format!(
+            "{}: the path has a glob character",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Makes the members table and fills it with bound values.
+fn members_table(conn: &Connection, members: &[ParquetMember]) -> duckdb::Result<()> {
+    conn.execute_batch(&format!(
+        "CREATE TABLE {} (tenant VARCHAR, member VARCHAR, generation VARCHAR, \
+         effective VARCHAR, effective_ms BIGINT)",
+        quote_ident(MEMBERS_TABLE)
+    ))?;
+    let mut insert = conn.prepare(&format!(
+        "INSERT INTO {} VALUES (?, ?, ?, ?, ?)",
+        quote_ident(MEMBERS_TABLE)
+    ))?;
+    for member in members {
+        insert.execute(duckdb::params![
+            member.tenant,
+            member.name,
+            member.generation.id,
+            member.generation.effective.to_string(),
+            member.generation.effective.as_millisecond(),
+        ])?;
+    }
+    Ok(())
 }
 
 /// `config` with `dir` as the only allowed directory.
@@ -461,31 +582,63 @@ fn scoped_config(config: &DuckDbConfig, dir: &Path) -> DuckDbConfig {
     config
 }
 
-/// Reads each manifest under the prefix, by member name.
-fn read_catalog(
-    destination: &dyn ReplicaDestination,
-    prefix: &str,
-) -> Result<BTreeMap<String, Vec<(String, Manifest)>>, LakeError> {
+/// The manifests under the prefix by member name, and the data keys that exist.
+type Catalog = (BTreeMap<String, Vec<(String, Manifest)>>, BTreeSet<String>);
+
+/// The version field alone. It reads a manifest of any version.
+#[derive(serde::Deserialize)]
+struct Versioned {
+    version: u32,
+}
+
+/// Reads the catalog under the prefix. See the module contract.
+fn read_catalog(destination: &dyn ReplicaDestination, prefix: &str) -> Result<Catalog, LakeError> {
+    let failed = |error: autumn_web::replication::DestinationError| {
+        LakeError::Destination(error.to_string())
+    };
     let keys = destination
         .list(&format!("{prefix}/manifests/"))
-        .map_err(|error| LakeError::Destination(error.to_string()))?;
+        .map_err(failed)?;
     let mut held: BTreeMap<String, Vec<(String, Manifest)>> = BTreeMap::new();
     for key in keys
         .into_iter()
         .filter(|key| Path::new(key).extension().is_some_and(|ext| ext == "json"))
     {
-        let body = destination
-            .get(&key)
-            .map_err(|error| LakeError::Destination(error.to_string()))?;
+        let body = destination.get(&key).map_err(failed)?;
+        if let Ok(Versioned { version }) = serde_json::from_slice(&body)
+            && version > MANIFEST_VERSION
+        {
+            return Err(LakeError::Destination(format!(
+                "manifest {key} has version {version}; this crate reads version {MANIFEST_VERSION}"
+            )));
+        }
         if let Ok(manifest) = serde_json::from_slice::<Manifest>(&body)
             && manifest.version == MANIFEST_VERSION
+            && names_own_keys(prefix, &key, &manifest)
         {
             held.entry(manifest.member.clone())
                 .or_default()
                 .push((key, manifest));
         }
     }
-    Ok(held)
+    let present = destination
+        .list(&format!("{prefix}/data/"))
+        .map_err(failed)?
+        .into_iter()
+        .collect();
+    Ok((held, present))
+}
+
+/// Returns `true` when the manifest at `key` names its own member and only data keys of the prefix.
+fn names_own_keys(prefix: &str, key: &str, manifest: &Manifest) -> bool {
+    let data = format!("{prefix}/data/");
+    catalog::member_dir_of(&manifest.member)
+        .is_some_and(|dir| key.starts_with(&format!("{prefix}/manifests/{dir}/")))
+        && manifest.tables.iter().all(|table| {
+            table.key.starts_with(&data)
+                && !has_glob(&table.key)
+                && autumn_web::replication::destination::validate_key(&table.key).is_ok()
+        })
 }
 
 // ── SQLite source ───────────────────────────────────────────────────────────
@@ -657,15 +810,10 @@ fn stage(
                 ),
         ),
     };
+    // Each value keeps its class. The appender casts it to the column type with the DuckDB rules,
+    // as the view casts. So a value has one text form, inside one member and across members.
     let select = std::iter::once(tenant_expr)
-        .chain(columns.iter().map(|column| {
-            let name = quote_ident(&column.name);
-            match column.physical() {
-                LakeType::BigInt | LakeType::Blob => name,
-                LakeType::Double => format!("CAST({name} AS REAL)"),
-                LakeType::Varchar => format!("CAST({name} AS TEXT)"),
-            }
-        }))
+        .chain(columns.iter().map(|column| quote_ident(&column.name)))
         .collect::<Vec<_>>()
         .join(", ");
     let query = format!("SELECT {select} FROM main.{}", quote_ident(table));
@@ -698,11 +846,28 @@ fn stage(
     Ok(rows)
 }
 
+/// One member of a [`ParquetLake`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ParquetMember {
+    /// The member name, for example `tenant:acme` or `slot:00042`.
+    pub name: String,
+    /// The tenant id of a tenant member. `None` for a slot member.
+    pub tenant: Option<String>,
+    /// The replica state of the files.
+    pub generation: LakeGeneration,
+    /// The rows of the member in all tables.
+    pub rows: u64,
+}
+
 /// A loaded Parquet lake. Clones share the DuckDB database and the files.
+///
+/// The last clone, and the last call, remove the scratch directory. The drop runs on that thread.
 #[derive(Clone)]
 pub struct ParquetLake {
     db: DuckDb,
     tables: Vec<String>,
+    members: Vec<ParquetMember>,
     dir: PathBuf,
 }
 
@@ -719,7 +884,8 @@ impl ParquetLake {
     /// Makes a query over the lake. Bind values with [`DuckDbQuery::bind`].
     ///
     /// Send one `SELECT`, `WITH`, `VALUES` or `FROM` query. Each table is a view with the column
-    /// `_autumn_tenant` first.
+    /// `_autumn_tenant` first. [`MEMBERS_TABLE`] lists the members.
+    /// Do not end the SQL with a comment after a `;`: the plugin then counts two statements.
     pub fn query(&self, sql: impl AsRef<str>) -> DuckDbQuery {
         self.db.query(catalog::wrap_query(sql.as_ref()))
     }
@@ -728,6 +894,12 @@ impl ParquetLake {
     #[must_use]
     pub fn tables(&self) -> &[String] {
         &self.tables
+    }
+
+    /// The members, sorted by name.
+    #[must_use]
+    pub fn members(&self) -> &[ParquetMember] {
+        &self.members
     }
 
     /// The directory that DuckDB reads.

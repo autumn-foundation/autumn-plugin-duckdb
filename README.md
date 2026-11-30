@@ -286,7 +286,7 @@ max_connections = 4                  # the fleet default
 
 ## A Parquet fleet lake
 
-The `lake` feature gives `ParquetLakeSink`, a sink for the Autumn `LakeSink` seam. It turns the replicas of a SQLite fleet into a Parquet lake. DuckDB queries the lake. The feature needs the `sqlite` feature of `autumn-web`: it turns it on.
+The `lake` feature gives `ParquetLakeSink`, a sink for the Autumn `LakeSink` seam. It turns the replicas of a SQLite fleet into a Parquet lake. DuckDB queries the lake. The feature turns on `fleet`, `parquet` and the `sqlite` feature of `autumn-web`.
 
 ```toml
 [dependencies]
@@ -314,6 +314,7 @@ pub async fn tenant_counts(
     config.memory_limit = Some("1GiB".to_owned());
     let sink = ParquetLakeSink::open(destination, "app/prod/lake/parquet")
         .await?
+        .outside_root(fleet.root())
         .with_config(config)?;
     let load = lake.load(sink).await?;
     let counts = load
@@ -330,21 +331,33 @@ pub async fn tenant_counts(
 
 What the sink does:
 
-- Core runs the inclusion rule. A tombstoned or purged tenant never reaches the sink. The next load deletes its files.
+- Core runs the inclusion rule. A tombstoned or purged tenant never reaches the sink. The next load deletes its files. Core applies the rule to each database, so in a slot fleet the rows of a deleted tenant stay in their slot.
 - The sink writes one Parquet file for each member and table: `<prefix>/data/<table>/_autumn_tenant=<id>/_autumn_date=<date>/<state>.parquet`. A slot member uses `_autumn_slot=<slot>`. The date is the UTC date of the replica state.
 - It keeps one manifest for each member and generation: `<prefix>/manifests/<kind>/<name>/<state>.json`. The manifests are the catalog. There is no DuckLake and no catalog database.
-- A load exports only changed members. A member with the same replica state keeps its files.
+- A load exports only changed members. A member with the same replica state keeps its files. A member with a lost file is exported again.
 - Each row has `_autumn_tenant`. A tenant member gives its id. A slot member gives the `tenant_id` column of the row, or `NULL`. So the sink takes slot fleets.
-- After each load, the sink deletes each key under its prefix that no manifest names. Use one loader for each prefix.
+- After each load, the sink deletes each key under `<prefix>/manifests/` and `<prefix>/data/` that no current manifest names. Use one loader for each prefix. Use another prefix for `as_of` loads.
+- A manifest of a newer version stops `open`, so an old build does not delete a new lake.
+- A destination failure fails the load. A member failure is an `Ingest` error: `skip_failed_tenants` skips it.
+- The export has no deadline. It runs on the blocking thread of the core load.
 
 Queries:
 
 - `ParquetLake::query` gives a `DuckDbQuery`. The deadline, the interrupt, the row limit, the byte limit and `memory_limit` of the `DuckDbConfig` apply.
-- Each table is a view. The first column is `_autumn_tenant`.
-- Send one query: `SELECT`, `WITH`, `VALUES` or `FROM`. The lake puts it in a subquery, so it cannot write files or change settings.
-- External access stays off. The sink downloads the files into a private scratch directory, and `allowed_directories` names only that directory. `read_in_place(root)` reads the files of a `FileDestination` at `root` with no copy.
+- Each table is a view. The first column is `_autumn_tenant`. The table `_autumn_lake_tenants` lists the members. `ParquetLake::members` gives the same list.
+- Send one query: `SELECT`, `WITH`, `VALUES` or `FROM`. The lake puts it in a subquery, so it cannot write files or change settings. Do not end the SQL with a comment after a `;`.
+- The sink turns off external access and locks the configuration. It downloads the files into a scratch directory with mode `0700`. `allowed_directories` names only that directory. `read_in_place(root)` reads the files of a `FileDestination` at `root` with no copy.
+- `outside_root(root)` refuses a scratch directory under the fleet root, as the core lake does.
+- Nulls sort first on `ASC`, as in SQLite. Set `default_null_order` in `settings` to change it.
+- The last `ParquetLake` clone and its last call remove the scratch directory, on the thread that drops them.
 
-Types: SQLite types are dynamic, Parquet types are fixed. A column gets the type of its stored values. Integers give `BIGINT`, reals give `DOUBLE`, text gives `VARCHAR` and blobs give `BLOB`. Integers and reals give `DOUBLE`. Other mixes give `VARCHAR`. A view casts each file to one type for each column. DuckDB sums a `BIGINT` column as a `HUGEINT`.
+Types: SQLite types are dynamic. Parquet types are fixed. A column gets the type of its stored values:
+
+- Integers give `BIGINT`, reals give `DOUBLE`, text gives `VARCHAR` and blobs give `BLOB`.
+- Integers and reals give `DOUBLE`. An integer above 2^53 then loses precision, and a whole number reads as a real.
+- Other mixes give `VARCHAR`. DuckDB casts each value to text, for example a blob to `\x00`. Text sorts as text.
+- A column with no value takes its declared type: `INT` gives `BIGINT`, `REAL`, `FLOA` or `DOUB` gives `DOUBLE`, `BLOB` gives `BLOB`. Each other type gives `VARCHAR`.
+- A view casts each file to one type for each column, by the same rules. DuckDB sums a `BIGINT` column as a `HUGEINT`.
 
 ## Operations
 
