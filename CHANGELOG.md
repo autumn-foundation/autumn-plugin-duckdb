@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- A DuckDB fleet can be a sidecar of another fleet, for example the SQLite
+  fleet: `DuckDbFleetPlugin::sidecar_of` and `attach_sidecar`. The DuckDB
+  file follows the keys and the slot ownership of that fleet. A delete of the
+  primary database deletes the DuckDB file.
+- `DuckDbEngine::on_rebuild` and `DuckDbFleetPlugin::on_rebuild`: hooks that
+  fill a new file from the tenant source. `FleetEngine::rebuild` runs them.
+- `DuckDbError::Fleet` and `FleetFailure`: a fleet error keeps its HTTP
+  status, for example 421 for a non-owner.
+- `instance_defaults`, and the `ship_mode` key of `[duckdb_fleet]`.
+
+### Changed
+
+- **Breaking:** The default ship mode of `DuckDbEngine` is
+  `ShipMode::Rebuild`. Set `ship_mode = "generations"` (or call
+  `ship_every`) to ship generations. `ship_every_secs` needs
+  `ship_mode = "generations"`.
+- **Breaking:** `FleetDuckDb::for_key` returns `DuckDbError`.
+  `DuckDbFleetConfig::ship_every` and `resident_bytes` are `Option`s.
+- Each fleet database gets one thread, `memory_limit = "256MiB"` and four
+  connections, unless `[duckdb_fleet.engine]` sets them. The fleet counts the
+  `memory_limit` of each open database. The default file name ends in
+  `.duckdb`.
+
 ## [0.4.0] - 2026-11-20
 
 ### Changed

@@ -12,15 +12,26 @@
 //!   so the check and the stamp are atomic.
 //! - `open` refuses a file of another key ([`FleetError::Misplaced`]) and a newer epoch
 //!   ([`FleetError::NewerEpoch`]). It never lowers the stamp.
+//! - When `open` makes a new file, it runs the rebuild hooks. A failed hook refuses the open
+//!   and deletes the new file. The next open tries again.
+//! - `rebuild` keeps the stamp, deletes the file, makes a new file and runs the rebuild hooks.
 //! - `close` refuses new calls and interrupts open calls. With no open call, it runs `CHECKPOINT`.
 //!   DuckDB closes the file when the last call ends.
 //! - `snapshot` waits for all connections of the pool, runs `CHECKPOINT`, and copies the file.
 //!   A file with no write since the last snapshot gives the same bytes.
 //! - `remove` deletes the file and its `.wal` file.
-//! - The ship mode is [`ShipMode::Generations`].
-//! - [`DuckDbFleetPlugin`] reads `[duckdb_fleet]`, makes the fleet and puts it in the app state.
-//!   [`FleetDuckDb`] is the extractor. It opens the database of the request tenant.
+//! - The ship mode is [`ShipMode::Rebuild`]: the file holds derived data. `ship_every` selects
+//!   [`ShipMode::Generations`].
+//! - `resident_bytes` is the `memory_limit` in bytes, unless the engine sets it.
+//! - A fleet error has the DuckDB error class only, never the DuckDB message.
+//!
+//! [`DuckDbFleetPlugin`] reads `[duckdb_fleet]`, makes the fleet and puts it in the app state.
+//! [`FleetDuckDb`] is the extractor. It opens the database of the request tenant.
+//! A [`FleetError`] becomes [`DuckDbError::Fleet`] with the same HTTP status.
+//!
 //! - With `[duckdb_fleet.ownership]`, the plugin claims its slot ranges before the first open.
+//! - With [`DuckDbFleetPlugin::sidecar_of`], the fleet is a sidecar. See [`attach_sidecar`].
+//!   It uses the ownership of its primary fleet. It never claims or releases slots.
 //! - The plugin closes idle databases, and closes all databases at shutdown. This runs in each role:
 //!   a role that opens a database must also close it.
 
@@ -759,11 +770,12 @@ fn follow<E: FleetEngine>() -> Follow {
 /// root = "data/tenants"
 /// path = "{bucket}/{tenant}.duckdb"
 /// max_resident_bytes = 4294967296
+/// ship_mode = "generations"
 /// ship_every_secs = 60
 /// resident_bytes = 268435456
 ///
 /// [duckdb_fleet.engine]
-/// memory_limit = "256MB"
+/// memory_limit = "256MiB"
 /// threads = 2
 /// max_connections = 4
 ///
@@ -771,8 +783,14 @@ fn follow<E: FleetEngine>() -> Follow {
 /// owner = "host-a"
 /// ```
 ///
-/// The top keys are the Autumn fleet keys (`[database.fleet]`). `engine` has the `[duckdb]` keys,
-/// except `path`. The variables `AUTUMN_DUCKDB_FLEET__ROOT` and
+/// The top keys are the Autumn fleet keys (`[database.fleet]`), and these keys:
+///
+/// - `ship_mode`: `"rebuild"` (the default, no replica) or `"generations"`.
+/// - `ship_every_secs`: the interval of `"generations"`. The default is 60.
+/// - `resident_bytes`: the memory that one open database counts. The default is `engine.memory_limit`.
+///
+/// `engine` has the `[duckdb]` keys, except `path`. A key that it does not set comes from
+/// [`instance_defaults`]. The variables `AUTUMN_DUCKDB_FLEET__ROOT` and
 /// `AUTUMN_DUCKDB_FLEET__OWNERSHIP__OWNER` set `root` and `ownership.owner`.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -852,15 +870,13 @@ impl DuckDbFleetConfig {
                         "{section}.engine.path must not be set: the fleet sets the path"
                     )));
                 }
-                engine
-                    .entry("threads")
-                    .or_insert_with(|| i64::from(DEFAULT_THREADS).into());
-                engine
-                    .entry("memory_limit")
-                    .or_insert_with(|| DEFAULT_MEMORY_LIMIT.into());
-                if !engine.contains_key("max_connections") {
-                    let max = i64::try_from(DEFAULT_MAX_CONNECTIONS).unwrap_or(i64::MAX);
-                    engine.insert("max_connections".to_owned(), max.into());
+                let max = i64::try_from(DEFAULT_MAX_CONNECTIONS).unwrap_or(i64::MAX);
+                for (key, value) in [
+                    ("threads", i64::from(DEFAULT_THREADS).into()),
+                    ("memory_limit", DEFAULT_MEMORY_LIMIT.into()),
+                    ("max_connections", max.into()),
+                ] {
+                    engine.entry(key).or_insert(value);
                 }
                 toml::Value::Table(engine)
                     .try_into()

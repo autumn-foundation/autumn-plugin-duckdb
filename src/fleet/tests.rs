@@ -1210,3 +1210,18 @@ async fn the_plugin_refuses_a_bad_sidecar() {
         "{text}"
     );
 }
+
+#[test]
+fn the_readme_config_is_valid() {
+    let readme = include_str!("../../README.md");
+    let start = readme.find("```toml\n[duckdb_fleet]").unwrap() + "```toml\n".len();
+    let end = start + readme[start..].find("```").unwrap();
+    let mut file: toml::Table = readme[start..end].parse().unwrap();
+    let section = file.remove("duckdb_fleet").unwrap();
+    let toml::Value::Table(section) = section else {
+        panic!("[duckdb_fleet] is not a table");
+    };
+    let config = DuckDbFleetConfig::from_table("duckdb_fleet", section).unwrap();
+    assert_eq!(config.engine, instance_defaults());
+    assert!(matches!(config.engine().ship_mode(), ShipMode::Rebuild));
+}

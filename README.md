@@ -50,7 +50,7 @@ async fn main() {
 }
 ```
 
-An app can have one DuckDB plugin only. Use `ATTACH` in a setup hook for more databases.
+An app can have one `DuckDbPlugin` only. Use `ATTACH` in a setup hook for more databases, or a fleet for one database for each tenant. See [Fleets](#fleets).
 
 The `bundled` feature is on by default. It builds DuckDB from source, so the first build takes some minutes. Turn it off to link a system `libduckdb`. The `parquet` and `json` features build those extensions into DuckDB. They also turn on `bundled`.
 
@@ -190,24 +190,40 @@ The `fleet` feature gives each tenant (or each slot) its own DuckDB file. Autumn
 autumn-plugin-duckdb = { version = "0.4", features = ["fleet"] }
 ```
 
+### A sidecar of the SQLite fleet
+
+Use this mode for per-tenant analytics next to a SQLite fleet (`[database.fleet]`). The DuckDB file of a tenant follows the SQLite database of that tenant:
+
+- It uses the same keys, so it uses the same slot and the same owner. The sidecar never claims slots.
+- When the SQLite database opens, the sidecar opens the DuckDB file. A missing file is made again with the rebuild hooks.
+- A delete or a restore of the SQLite database closes the DuckDB file. A delete also deletes it.
+
 ```rust,no_run
 # #[cfg(feature = "fleet")]
 # mod example {
 use autumn_plugin_duckdb::fleet::{DuckDbFleetPlugin, FleetDuckDb};
 use autumn_plugin_duckdb::DuckDbResultExt as _;
+use autumn_web::db::fleet::SqliteEngine;
 use autumn_web::prelude::*;
 
 #[get("/events/count")]
 async fn count(db: FleetDuckDb) -> AutumnResult<String> {
-    let rows = db.query("SELECT count(*) AS n FROM events").fetch().await.or_http()?;
-    Ok(format!("{rows:?}"))
+    let n: i64 = db.query("SELECT count(*) FROM events").fetch_one_as().await.or_http()?;
+    Ok(n.to_string())
 }
 
 pub async fn run() {
     autumn_web::app()
-        .plugin(DuckDbFleetPlugin::new().setup(|conn| {
-            conn.execute_batch("CREATE TABLE IF NOT EXISTS events (at TIMESTAMP, kind TEXT)")
-        }))
+        .plugin(
+            DuckDbFleetPlugin::new()
+                .sidecar_of::<SqliteEngine>()
+                .setup(|conn| conn.execute_batch("CREATE TABLE IF NOT EXISTS events (at TIMESTAMP, kind TEXT)"))
+                .on_rebuild(|key, db| async move {
+                    // Read the source rows of `key` and insert them into `db`.
+                    let _ = (key, db);
+                    Ok(())
+                }),
+        )
         .routes(routes![count])
         .run()
         .await;
@@ -216,33 +232,44 @@ pub async fn run() {
 # fn main() {}
 ```
 
+The sidecar root must not be the SQLite fleet root. The mode must be the SQLite fleet mode. Do not set `[duckdb_fleet.ownership]` for a sidecar.
+
+### A fleet with its own ownership
+
+Without `sidecar_of`, the DuckDB fleet stands alone. With `[duckdb_fleet.ownership]`, it claims its own slot ranges.
+
+### Configuration
+
 The plugin reads `[duckdb_fleet]`. The top keys are the Autumn fleet keys, as in `[database.fleet]`. `engine` has the `[duckdb]` keys, except `path`:
 
 ```toml
 [duckdb_fleet]
 mode = "tenant"                      # one file for each tenant; "slot" gives one for each slot
-root = "data/tenants"
-create_on_demand = true
-path = "{bucket}/{tenant}.duckdb"
+root = "data/analytics"
+create_on_demand = true              # a sidecar always creates a missing file
+path = "{bucket}/{tenant}.duckdb"    # the default; "{bucket}/slot-{slot}.duckdb" in slot mode
 max_resident_bytes = 4294967296      # the memory budget of all open files
-ship_every_secs = 60                 # the interval between two replica generations
-resident_bytes = 268435456           # the memory that one open file counts
+ship_mode = "rebuild"                # "rebuild" (no replica) or "generations"
+# ship_every_secs = 60               # the interval of "generations"
+# resident_bytes = 268435456         # the default is engine.memory_limit in bytes
 
-[duckdb_fleet.engine]
-memory_limit = "256MB"
-threads = 2
-max_connections = 4
-
-[duckdb_fleet.ownership]
-owner = "host-a"
+[duckdb_fleet.engine]                # a key that is not set gets the fleet default
+threads = 1                          # the fleet default
+memory_limit = "256MiB"              # the fleet default
+max_connections = 4                  # the fleet default
 ```
 
 `AUTUMN_DUCKDB_FLEET__ROOT` and `AUTUMN_DUCKDB_FLEET__OWNERSHIP__OWNER` set `root` and `ownership.owner`.
 
-- The extractor opens the file of the request tenant. It gives `400` with no tenant and `421` when another host owns the slot. In a job, use `FleetDuckDb::for_key(&state, tenant)`.
+### Behavior
+
+- The extractor opens the file of the request tenant. It gives `400` with no tenant and `421` when another host owns the slot. `FleetDuckDb::for_key(&state, tenant)` opens a file in a job. Its error is `DuckDbError::Fleet`, with the same status.
 - Each file has the table `autumn_fleet.identity`. It holds the tenant key and the ownership epoch. A file of another key, or of a newer epoch, does not open.
-- A snapshot waits for the calls of the file, runs `CHECKPOINT` and copies the file. With replication, Autumn ships a new generation only when the file changed.
+- Rebuild mode is the default. The file holds derived data: the rebuild hooks make it again from the tenant source. A restore runs the hooks on a new file. `ship_mode = "generations"` ships the file to the Autumn replica.
+- Each file counts its `memory_limit` against `max_resident_bytes`. Above the budget, the fleet closes the oldest idle file.
+- A snapshot waits for the calls of the file, runs `CHECKPOINT` and copies the file.
 - The plugin closes idle files, and all files at shutdown, in each role.
+- All other rules stay: a blocking thread for each call, a deadline with an interrupt, a new connection for each call, no external access, and a locked configuration.
 - The engine passes the Autumn fleet conformance kit (`autumn_web::plugin_conformance::fleet`).
 
 ## Operations

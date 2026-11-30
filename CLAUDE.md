@@ -31,13 +31,14 @@ The MSRV is 1.97. The first build compiles DuckDB from C++ source. It takes some
 | `temporal` | pure | Date, time and timestamp text. |
 | `value` | pure | `Value` and `Row`. Conversion from DuckDB values. Result size. |
 | `decode` | pure | Serde decoding of `Value` and `Row`. |
+| `memory` | pure | Parses DuckDB memory text, for example `256MiB`, into bytes (feature `fleet`). |
 | `error` | data | `DuckDbError`, the error class and the HTTP status map. |
 | `pool` | glue | The connection pool and the open steps. |
 | `client` | glue | `DuckDb` and `DuckDbQuery`: run, timeout, interrupt, limits. |
 | `plugin` | glue | `DuckDbPlugin` and the extractor. |
 | `health` | glue | The readiness check. |
 | `metrics` | glue | Counters and the metrics source. |
-| `fleet` | glue | `DuckDbEngine`, `DuckDbFleetPlugin` and `FleetDuckDb` (feature `fleet`): one file for each tenant or slot. |
+| `fleet` | glue | `DuckDbEngine`, `DuckDbFleetPlugin`, `FleetDuckDb` and the sidecar (feature `fleet`): one file for each tenant or slot. |
 
 Each pure module has a `# Contract` doc section. Change the contract first. Then change the tests. Then change the code.
 
@@ -64,6 +65,7 @@ Each pure module has a `# Contract` doc section. Change the contract first. Then
 - `AppState::begin_shutdown_for_test` marks the shutdown. Calls must still work: Autumn drains the requests before the hooks.
 - A slow query for timeout tests: `SELECT count(*) FROM range(100000) a, range(10000000) b`.
 - Do not use sleeps to order events in tests. Use the `hold` helper in `client::tests`: it holds a connection until a signal.
+- Sidecar hooks run on tasks. `fleet::tests` waits for their result with `eventually`. It polls with a time limit.
 
 ## Documentation style
 
