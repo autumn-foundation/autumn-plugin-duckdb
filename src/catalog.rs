@@ -46,6 +46,7 @@ use std::collections::BTreeMap;
 
 use autumn_web::db::fleet_lake::LakeGeneration;
 use autumn_web::fleet_layout::FleetDbKey;
+use autumn_web::replication::destination::validate_key;
 use autumn_web::time::Timestamp;
 use serde::{Deserialize, Serialize};
 
@@ -82,28 +83,49 @@ impl LakeType {
 
     /// The type of one SQLite storage class. `null` and unknown text give `None`.
     pub(crate) fn of_class(class: &str) -> Option<Self> {
-        let _ = class;
-        None
+        match class {
+            "integer" => Some(Self::BigInt),
+            "real" => Some(Self::Double),
+            "text" => Some(Self::Varchar),
+            "blob" => Some(Self::Blob),
+            _ => None,
+        }
     }
 
     /// The type that holds the values of both types.
     #[must_use]
     pub(crate) const fn join(self, other: Self) -> Self {
-        let _ = other;
-        self
+        match (self, other) {
+            (Self::BigInt, Self::BigInt) => Self::BigInt,
+            (Self::BigInt | Self::Double, Self::BigInt | Self::Double) => Self::Double,
+            (Self::Blob, Self::Blob) => Self::Blob,
+            _ => Self::Varchar,
+        }
     }
 }
 
 /// The type of one column from its comma-separated SQLite classes.
 pub(crate) fn file_type(classes: &str) -> Option<LakeType> {
-    let _ = classes;
-    None
+    classes
+        .split(',')
+        .filter_map(LakeType::of_class)
+        .reduce(LakeType::join)
 }
 
 /// The type for a declared SQLite column type, by the SQLite affinity rules.
 pub(crate) fn affinity_type(declared: &str) -> LakeType {
-    let _ = declared;
-    LakeType::Blob
+    let upper = declared.to_ascii_uppercase();
+    let has = |part: &str| upper.contains(part);
+    if has("INT") {
+        LakeType::BigInt
+    } else if has("CHAR") || has("CLOB") || has("TEXT") {
+        LakeType::Varchar
+    } else if has("BLOB") || upper.trim().is_empty() {
+        LakeType::Blob
+    } else {
+        // REAL, FLOA, DOUB and NUMERIC affinity.
+        LakeType::Double
+    }
 }
 
 /// One column of one Parquet file.
@@ -152,30 +174,49 @@ pub(crate) struct Manifest {
 
 /// One destination key segment for `text`.
 pub(crate) fn segment(text: &str) -> String {
-    text.to_owned()
+    if text.is_empty() {
+        return "%".to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-' {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 /// The directory of a member: `tenant/<id>` or `slot/<NNNNN>`.
 pub(crate) fn member_dir(key: &FleetDbKey) -> String {
-    let _ = key;
-    String::new()
+    match key {
+        FleetDbKey::Tenant { id, .. } => format!("tenant/{}", segment(id.as_str())),
+        FleetDbKey::Slot(slot) => format!("slot/{slot:05}"),
+    }
 }
 
 /// The name of a replica state.
 pub(crate) fn state(generation: &LakeGeneration) -> String {
-    generation.id.clone()
+    let id = segment(&generation.id);
+    match generation.segment {
+        Some((index, seq)) => format!("{id}.{index}.{seq}"),
+        None => id,
+    }
 }
 
 /// The UTC date of `at`, as `YYYY-MM-DD`.
 pub(crate) fn date(at: Timestamp) -> String {
-    let _ = at;
-    String::new()
+    at.strftime("%Y-%m-%d").to_string()
 }
 
 /// The manifest key of a member state.
 pub(crate) fn manifest_key(prefix: &str, key: &FleetDbKey, generation: &LakeGeneration) -> String {
-    let _ = (prefix, key, generation);
-    String::new()
+    format!(
+        "{prefix}/manifests/{}/{}.json",
+        member_dir(key),
+        state(generation)
+    )
 }
 
 /// The data key of one table of a member state.
@@ -185,12 +226,27 @@ pub(crate) fn data_key(
     key: &FleetDbKey,
     generation: &LakeGeneration,
 ) -> String {
-    let _ = (prefix, table, key, generation);
-    String::new()
+    let partition = match key {
+        FleetDbKey::Tenant { id, .. } => format!("{TENANT_COLUMN}={}", segment(id.as_str())),
+        FleetDbKey::Slot(slot) => format!("_autumn_slot={slot:05}"),
+    };
+    format!(
+        "{prefix}/data/{}/{partition}/_autumn_date={}/{}.parquet",
+        segment(&table.to_ascii_lowercase()),
+        date(generation.effective),
+        state(generation)
+    )
 }
 
 /// The checked prefix, or why it is refused.
 pub(crate) fn check_prefix(prefix: &str) -> Result<String, String> {
+    let prefix = prefix.trim_end_matches('/');
+    validate_key(prefix).map_err(|error| error.to_string())?;
+    if prefix.split('/').any(|part| part == "fleet") {
+        return Err(format!(
+            "lake prefix {prefix:?} has a `fleet` segment; core lists `<base>/fleet/`"
+        ));
+    }
     Ok(prefix.to_owned())
 }
 
@@ -206,13 +262,95 @@ pub(crate) fn quote_text(text: &str) -> String {
 
 /// The `CREATE VIEW` statement of table `name` over `files`: local paths and their columns.
 pub(crate) fn view_sql(name: &str, files: &[(String, &[ColumnFile])]) -> String {
-    let _ = (name, files, BTreeMap::<String, String>::new());
-    String::new()
+    let columns = view_columns(files);
+    // Files with one schema share one list. The groups keep the order of first use.
+    let mut groups: Vec<(Vec<(&str, LakeType)>, Vec<&str>)> = Vec::new();
+    for (path, file) in files {
+        let schema: Vec<(&str, LakeType)> = file
+            .iter()
+            .map(|column| (column.name.as_str(), column.physical()))
+            .collect();
+        match groups.iter_mut().find(|(known, _)| *known == schema) {
+            Some((_, paths)) => paths.push(path),
+            None => groups.push((schema, vec![path])),
+        }
+    }
+    let selects: Vec<String> = groups
+        .iter()
+        .map(|(schema, paths)| {
+            let mut list = vec![quote_ident(TENANT_COLUMN)];
+            for column in &columns {
+                let source = schema
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(&column.name))
+                    .map_or_else(|| "NULL".to_owned(), |(name, _)| quote_ident(name));
+                list.push(format!(
+                    "CAST({source} AS {}) AS {}",
+                    column.kind.sql(),
+                    quote_ident(&column.name)
+                ));
+            }
+            let paths = paths
+                .iter()
+                .map(|path| quote_text(path))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "SELECT {} FROM read_parquet([{paths}], hive_partitioning = false)",
+                list.join(", ")
+            )
+        })
+        .collect();
+    format!(
+        "CREATE OR REPLACE VIEW {} AS\n{}",
+        quote_ident(name),
+        selects.join("\nUNION ALL\n")
+    )
+}
+
+/// One column of a view.
+struct ViewColumn {
+    name: String,
+    kind: LakeType,
+}
+
+/// The columns of a view, in the order of first use. See the module contract.
+fn view_columns(files: &[(String, &[ColumnFile])]) -> Vec<ViewColumn> {
+    // Lower case name to (first spelling, first declared type, joined type).
+    let mut order: Vec<String> = Vec::new();
+    let mut seen: BTreeMap<String, (String, String, Option<LakeType>)> = BTreeMap::new();
+    for column in files.iter().flat_map(|(_, file)| file.iter()) {
+        let lower = column.name.to_ascii_lowercase();
+        match seen.get_mut(&lower) {
+            Some((_, _, kind)) => {
+                *kind = match (*kind, column.stored) {
+                    (Some(a), Some(b)) => Some(a.join(b)),
+                    (a, b) => a.or(b),
+                };
+            }
+            None => {
+                order.push(lower.clone());
+                seen.insert(
+                    lower,
+                    (column.name.clone(), column.declared.clone(), column.stored),
+                );
+            }
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|lower| seen.remove(&lower))
+        .map(|(name, declared, kind)| ViewColumn {
+            name,
+            kind: kind.unwrap_or_else(|| affinity_type(&declared)),
+        })
+        .collect()
 }
 
 /// `sql` as a subquery. See the module contract.
 pub(crate) fn wrap_query(sql: &str) -> String {
-    sql.to_owned()
+    let body = sql.trim_end_matches(|c: char| c == ';' || c.is_whitespace());
+    format!("SELECT * FROM (\n{body}\n)")
 }
 
 #[cfg(test)]
