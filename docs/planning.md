@@ -306,3 +306,110 @@ Four review agents read the fleet change. Each agent had one angle. Each fix got
 | Security and rules | The rebuild hooks had no deadline. `read_stamp` opened DuckDB with the default extension flags. A stamp that could not be read became 0. A memory limit of 0 bytes escaped the budget. A very large `ship_every_secs` panics in Autumn. |
 | API and documentation | The `Retry-After` text, the CHANGELOG breaking changes and some ASD-STE100 sentences needed fixes. |
 | Test quality | Some asserts passed for the wrong reason. The plugin startup hook and the ownership path had no test. |
+
+## 9. A Parquet lake on the `LakeSink` seam
+
+Autumn 0.11 gives the `LakeSink` seam. Core lists the replicas, applies the tombstone rule, asks the sink `has`, restores each other member and calls `add`. The core lake is one SQLite file. This crate adds a Parquet lake that DuckDB queries.
+
+### Brainstorming
+
+1. `ParquetLakeSink` implements `LakeSink`. `finish` gives a `ParquetLake`.
+2. One Parquet file for each member and table.
+3. Keys: `<prefix>/data/<table>/_autumn_tenant=<id>/_autumn_date=<date>/<state>.parquet`.
+4. A slot member uses `_autumn_slot=<slot>` in the key.
+5. Each row has an `_autumn_tenant` column. A tenant member gives its id. A slot member gives the `tenant_id` column of the row.
+6. One manifest for each member and generation: `<prefix>/manifests/<kind>/<name>/<state>.json`.
+7. `has` compares the generation in the manifest. `keep` restores nothing.
+8. `finish` deletes each manifest and each data file that no current manifest names.
+9. The sink reads the restored SQLite file with Diesel. DuckDB has no SQLite reader without the network.
+10. A DuckDB appender loads the rows into a staging table. `COPY` writes the Parquet file.
+11. The column type comes from the stored values, not only from the declared type.
+12. The manifest records the type of each column. The view casts each column to one type.
+13. `ParquetLake::query` returns a `DuckDbQuery`. Deadline, interrupt, row limit and `memory_limit` apply.
+14. The query wraps the SQL in `SELECT * FROM (...)`. So SQL cannot write files.
+15. The sink downloads the Parquet set into a private scratch directory. `allowed_directories` names it.
+16. `read_in_place` reads the files of a file destination where they are. No copy.
+17. A DuckLake catalog. A catalog database.
+18. Arrow output.
+
+### Reverse brainstorming
+
+| How to make it fail | Countermeasure |
+|---------------------|----------------|
+| Put the lake under `<base>/fleet/`. Core lists it as a database. | Refuse a prefix with a `fleet` segment. |
+| A table name has `/`, `:` or `..`. The key escapes or the destination refuses it. | Encode each key segment. Keep only ASCII letters, digits, `_` and `-`. |
+| `Notes` and `notes` become two views. | Group tables by the ASCII lower case name, as SQLite does. |
+| One tenant stores text in an `INTEGER` column. The union of the files fails. | The manifest records the type. The view casts to the join of the types: `VARCHAR` for a mix. |
+| A column is all `NULL`. Its Parquet type breaks the cast to another type. | Write an all-`NULL` column as `VARCHAR`. It casts to each type. |
+| `BLOB` and `VARCHAR` files union to `BLOB`. Text becomes bytes. | The view casts. DuckDB does not pick the type. |
+| A load fails after it writes part of a member. | `add` deletes the files that it wrote. `finish` deletes each file that no manifest names. |
+| A crash leaves two manifests for one member. | `has` accepts a manifest with the same generation. `finish` deletes the others. |
+| A tombstoned or purged tenant stays in the lake. | Core never gives it to `has` or `add`. `finish` deletes it. |
+| SQL writes into the scratch directory with `COPY`. | The query wraps the SQL as a subquery. `COPY` is not valid there. |
+| SQL reads `/etc/passwd`. | External access stays off. `allowed_directories` names the lake directory only. |
+| A query runs without end or uses all memory. | The `DuckDb` handle gives the deadline, the interrupt, the row limit and `memory_limit`. |
+| The scratch directory goes away while a query runs. | The `DuckDb` handle keeps the directory until the last clone drops. |
+| An error shows a DuckDB message with a key value. | A `LakeError` holds the DuckDB error class only. |
+| Tests need the network. | Tests use a file destination and temporary directories. |
+
+### Six thinking hats
+
+**White hat (facts).**
+
+- `LakeMember::file` is a checkpointed SQLite file. Core removes it after `add`.
+- `LakeGeneration` holds the generation id, the WAL position and the effective time. Two equal values restore the same data.
+- Core calls `has` only for included members. A deleted or purged tenant never reaches the sink.
+- Destination keys refuse `:`, `\`, empty segments, `.` and `..`.
+- DuckDB 1.5 reads Parquet under `allowed_directories` with external access off.
+- `union_by_name` widens `BIGINT` and `DOUBLE` to `DOUBLE`. It fails for `BLOB` and a number. It turns `VARCHAR` and `BLOB` into `BLOB`.
+- An empty table gives a valid Parquet file with its schema.
+
+**Red hat (feelings).**
+
+- Operators want the same answer from both lakes.
+- A load that copies every tenant again each time feels wasteful.
+
+**Black hat (risks).**
+
+- SQLite types are dynamic. Parquet types are fixed. A mixed column loses its storage class: it becomes text.
+- Two loaders on one prefix delete the files of each other. One loader for each prefix.
+- `read_in_place` reads live files. A later load can delete a file that an old lake reads.
+
+**Yellow hat (benefits).**
+
+- Parquet is columnar and compressed. DuckDB scans it fast.
+- A second load exports only changed members.
+- Other tools can read the Parquet files.
+
+**Green hat (new ideas).**
+
+- The view reads one `read_parquet` list for each file schema. Most tables have one schema, so one list.
+- `_autumn_tenant` in each file lets DuckDB skip row groups by statistics.
+
+**Blue hat (process).**
+
+- Contract first: the pure `catalog` module.
+- Red: tests for keys, the type rule, the view SQL and the query wrap.
+- Green: the minimum code.
+- Red: fleet tests against the core SQLite lake on the same fleet. Green: the `lake` module.
+- Refactor with all gates green. Then review agents check the change from more than one angle.
+
+### Decisions
+
+- Feature `lake` = `fleet`, `parquet` and `autumn-web/sqlite`.
+- No DuckLake and no catalog database. Core inclusion and the manifest files are the catalog.
+- A column type is the join of its stored classes: integer gives `BIGINT`, real gives `DOUBLE`, text gives `VARCHAR`, blob gives `BLOB`. `BIGINT` and `DOUBLE` join to `DOUBLE`. Other mixes join to `VARCHAR`.
+- SQLite casts each value to the file type. A column with no value uses `VARCHAR` in the file.
+- The view type of a column joins the file types. With no value in any file, the declared affinity selects the type.
+- The sink takes slots. A slot row gets `_autumn_tenant` from its `tenant_id` column, or `NULL`.
+- The date in the key is the UTC date of the effective time of the generation.
+- `finish` deletes unnamed files. A failed delete fails the load. The next load tries again.
+
+### TDD plan
+
+1. `catalog`: segment encoding, member directories, keys, the affinity rule, the type join, the view SQL, the query wrap.
+2. `lake`: a tenant fleet. The Parquet lake matches the core lake: counts, rows and per-tenant counts.
+3. `lake`: a second load exports only the changed tenant. A third load exports nothing.
+4. `lake`: a deleted tenant and a purged tenant leave the lake and the destination.
+5. `lake`: a slot fleet loads. Mixed types and all-`NULL` columns query.
+6. `lake`: the deadline, the row limit and the file access rules apply to lake queries.
