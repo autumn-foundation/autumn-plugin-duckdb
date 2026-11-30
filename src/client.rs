@@ -61,6 +61,8 @@ struct Inner {
     shutdown_done: OnceCell<()>,
     open: Mutex<HashMap<u64, Arc<Ticket>>>,
     next_id: AtomicU64,
+    /// A value that lives as long as the handle, for example the files that views read.
+    _keep: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 /// Why the plugin cancelled a call.
@@ -234,12 +236,22 @@ impl DuckDb {
         setups: Vec<Setup>,
         metrics: Arc<Metrics>,
     ) -> Result<Self, DuckDbError> {
+        tokio::task::spawn_blocking(move || Self::open_blocking(config, &setups, metrics, None))
+            .await
+            .map_err(|_| DuckDbError::TaskFailed)?
+    }
+
+    /// Opens the database on the calling thread. It blocks.
+    ///
+    /// The handle keeps `keep` until the last clone drops.
+    pub(crate) fn open_blocking(
+        config: DuckDbConfig,
+        setups: &[Setup],
+        metrics: Arc<Metrics>,
+        keep: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<Self, DuckDbError> {
         config.validate()?;
-        let (root, config) = tokio::task::spawn_blocking(move || {
-            pool::open(&config, &setups).map(|root| (root, config))
-        })
-        .await
-        .map_err(|_| DuckDbError::TaskFailed)??;
+        let root = pool::open(&config, setups)?;
         Ok(Self {
             inner: Arc::new(Inner {
                 pool: Pool::new(root, config.max_connections),
@@ -249,6 +261,7 @@ impl DuckDb {
                 shutdown_done: OnceCell::new(),
                 open: Mutex::new(HashMap::new()),
                 next_id: AtomicU64::new(0),
+                _keep: keep,
             }),
         })
     }

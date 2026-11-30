@@ -166,7 +166,7 @@ impl Host {
     /// Runs `statements` on the database of `id`, then closes it, so its replica holds every commit.
     async fn ship(&self, id: &str, statements: &[&str]) {
         let key = self.fleet.key_for(id).unwrap();
-        let db = self.fleet.provision(&key).await.unwrap();
+        let db = self.fleet.open(&key).await.unwrap();
         for sql in statements {
             exec(&db, sql).await;
         }
@@ -193,9 +193,7 @@ impl Host {
 
     /// The keys under the lake prefix.
     fn lake_keys(&self, under: &str) -> Vec<String> {
-        self.recording
-            .list(&format!("{PREFIX}/{under}/"))
-            .unwrap()
+        self.recording.list(&format!("{PREFIX}/{under}/")).unwrap()
     }
 }
 
@@ -254,6 +252,8 @@ fn lake_cell(value: &Value) -> Cell {
     match value {
         Value::Null => Cell::Null,
         Value::Int(v) => Cell::Int(*v),
+        // DuckDB sums a `BIGINT` as a `HUGEINT`.
+        Value::HugeInt(v) => Cell::Int(i64::try_from(*v).unwrap()),
         Value::Float(v) => Cell::Real(*v),
         Value::Text(v) => Cell::Text(v.clone()),
         Value::Blob(v) => Cell::Blob(v.clone()),
@@ -283,7 +283,10 @@ async fn parquet_rows(lake: &ParquetLake, sql: &str) -> Vec<Vec<Cell>> {
 }
 
 fn tenants_of(load: &LakeLoad<ParquetLake>) -> Vec<String> {
-    load.members.iter().map(|member| member.key.name()).collect()
+    load.members
+        .iter()
+        .map(|member| member.key.name())
+        .collect()
 }
 
 // ── The lake matches the core lake ──────────────────────────────────────────
@@ -313,10 +316,7 @@ async fn results_match_the_core_lake() {
         assert_eq!(parquet, core, "{sql}");
     }
     // Spot checks of the shared answer.
-    assert_eq!(
-        parquet_rows(&load.lake, MATCHES[0]).await,
-        [[Cell::Int(6)]]
-    );
+    assert_eq!(parquet_rows(&load.lake, MATCHES[0]).await, [[Cell::Int(6)]]);
     assert_eq!(
         parquet_rows(&load.lake, MATCHES[4]).await,
         [
@@ -335,7 +335,11 @@ async fn the_files_follow_the_layout() {
     assert_eq!(data.len(), 5, "{data:?}");
     let acme = data
         .iter()
-        .find(|key| key.starts_with(&format!("{PREFIX}/data/notes/_autumn_tenant=acme/_autumn_date=")))
+        .find(|key| {
+            key.starts_with(&format!(
+                "{PREFIX}/data/notes/_autumn_tenant=acme/_autumn_date="
+            ))
+        })
         .unwrap();
     assert!(acme.ends_with(".parquet"), "{acme}");
     let manifests = host.lake_keys("manifests");
@@ -367,8 +371,11 @@ async fn a_second_load_exports_only_changed_tenants() {
     );
     let before = host.lake_keys("data");
 
-    host.ship("globex", &["INSERT INTO notes VALUES ('g2', 20, NULL, NULL)"])
-        .await;
+    host.ship(
+        "globex",
+        &["INSERT INTO notes VALUES ('g2', 20, NULL, NULL)"],
+    )
+    .await;
     let second = host.load().await;
     let restored: Vec<(String, bool)> = second
         .members
@@ -436,7 +443,8 @@ async fn deleted_and_purged_tenants_leave_the_lake() {
             .iter()
             .any(|skip| skip.name == "initech" && skip.reason == SkipReason::Deleted)
     );
-    for sql in MATCHES {
+    // Only initech had `tags.weight`, so neither lake has it now.
+    for sql in MATCHES.iter().filter(|sql| !sql.contains("weight")) {
         assert_eq!(
             parquet_rows(&load.lake, sql).await,
             core_rows(&host, sql).await,
@@ -511,7 +519,11 @@ async fn a_slot_fleet_loads_with_the_tenant_of_each_row() {
     );
     // A table with no `tenant_id` column gives `NULL`.
     assert_eq!(
-        parquet_rows(&load.lake, "SELECT COUNT(*), COUNT(_autumn_tenant) FROM settings").await,
+        parquet_rows(
+            &load.lake,
+            "SELECT COUNT(*), COUNT(_autumn_tenant) FROM settings"
+        )
+        .await,
         [[Cell::Int(3), Cell::Int(0)]]
     );
     assert!(
@@ -536,10 +548,17 @@ async fn mixed_and_empty_columns_query() {
     host.ship("globex", &[table, "INSERT INTO t VALUES ('n/a', 7, 5)"])
         .await;
     // No values: each column is all NULL.
-    host.ship("initech", &[table, "INSERT INTO t VALUES (NULL, NULL, NULL)"])
-        .await;
+    host.ship(
+        "initech",
+        &[table, "INSERT INTO t VALUES (NULL, NULL, NULL)"],
+    )
+    .await;
     let load = host.load().await;
-    let rows = parquet_rows(&load.lake, "SELECT _autumn_tenant, n, x, b FROM t ORDER BY 1, 2").await;
+    let rows = parquet_rows(
+        &load.lake,
+        "SELECT _autumn_tenant, n, x, b FROM t ORDER BY 1, 2",
+    )
+    .await;
     let text = |value: &str| Cell::Text(value.to_owned());
     assert_eq!(
         rows,
@@ -616,11 +635,18 @@ async fn a_stray_or_unreadable_key_is_removed() {
 #[tokio::test]
 async fn a_prefix_under_the_fleet_listing_is_refused() {
     let host = host(FleetMode::Tenant, Duration::ZERO);
-    for prefix in [format!("{BASE}/fleet/lake"), String::new(), "a/../b".to_owned()] {
+    for prefix in [
+        format!("{BASE}/fleet/lake"),
+        String::new(),
+        "a/../b".to_owned(),
+    ] {
         let error = ParquetLakeSink::open(host.destination(), prefix.clone())
             .await
             .unwrap_err();
-        assert!(matches!(error, LakeError::Destination(_)), "{prefix}: {error}");
+        assert!(
+            matches!(error, LakeError::Destination(_)),
+            "{prefix}: {error}"
+        );
     }
 }
 
@@ -641,7 +667,12 @@ async fn an_empty_fleet_gives_an_empty_lake() {
     let load = host.load().await;
     assert!(load.members.is_empty());
     assert!(load.lake.tables().is_empty());
-    let error = load.lake.query("SELECT * FROM notes").fetch().await.unwrap_err();
+    let error = load
+        .lake
+        .query("SELECT * FROM notes")
+        .fetch()
+        .await
+        .unwrap_err();
     assert_eq!(error.class(), Some("Catalog"));
 }
 
@@ -692,13 +723,12 @@ async fn queries_keep_the_limits_and_the_file_rules() {
         "SET lock_configuration = false",
     ] {
         let error = lake.query(sql).fetch().await.unwrap_err();
-        assert!(matches!(error, DuckDbError::Database { .. }), "{sql}: {error}");
+        assert!(
+            matches!(error, DuckDbError::Database { .. }),
+            "{sql}: {error}"
+        );
     }
-    let error = lake
-        .query("SELECT 1; SELECT 2")
-        .fetch()
-        .await
-        .unwrap_err();
+    let error = lake.query("SELECT 1; SELECT 2").fetch().await.unwrap_err();
     assert!(
         matches!(error, DuckDbError::MultipleStatements { .. }),
         "{error}"
@@ -746,15 +776,9 @@ async fn read_in_place_reads_the_destination_files() {
     assert!(!host.lake_keys("data").is_empty(), "in-place files stay");
 }
 
-#[test]
-fn the_debug_text_names_no_secret() {
-    let sink = ParquetLakeSink {
-        destination: Arc::new(FileDestination::new(std::env::temp_dir()).unwrap()),
-        prefix: PREFIX.to_owned(),
-        config: DuckDbConfig::default(),
-        scratch: None,
-        in_place: None,
-    };
-    let text = format!("{sink:?}");
+#[tokio::test]
+async fn the_debug_text_names_the_prefix() {
+    let host = host(FleetMode::Tenant, Duration::ZERO);
+    let text = format!("{:?}", host.sink().await);
     assert!(text.contains(PREFIX), "{text}");
 }

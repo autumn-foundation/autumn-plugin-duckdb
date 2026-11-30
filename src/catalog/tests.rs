@@ -71,7 +71,10 @@ fn a_state_adds_the_wal_position() {
 #[test]
 fn the_date_is_the_utc_date_of_the_effective_time() {
     assert_eq!(date("2026-03-04T23:59:59Z".parse().unwrap()), "2026-03-04");
-    assert_eq!(date("2026-03-04T23:59:59-05:00".parse().unwrap()), "2026-03-05");
+    assert_eq!(
+        date("2026-03-04T23:59:59-05:00".parse().unwrap()),
+        "2026-03-05"
+    );
 }
 
 #[test]
@@ -106,7 +109,16 @@ fn keys_follow_the_layout() {
 fn a_prefix_is_checked() {
     assert_eq!(check_prefix("app/prod/lake/").unwrap(), "app/prod/lake");
     assert_eq!(check_prefix("app/fleet-lake").unwrap(), "app/fleet-lake");
-    for bad in ["", "/", "/abs", "a//b", "a/../b", "a:b", "app/prod/fleet", "fleet/x"] {
+    for bad in [
+        "",
+        "/",
+        "/abs",
+        "a//b",
+        "a/../b",
+        "a:b",
+        "app/prod/fleet",
+        "fleet/x",
+    ] {
         assert!(check_prefix(bad).is_err(), "{bad:?} must be refused");
     }
 }
@@ -242,7 +254,12 @@ fn a_view_casts_each_file_to_one_schema() {
     let path = |name: &str| dir.path().join(name).display().to_string();
     let conn = Connection::open_in_memory().unwrap();
     // `a`: integers. `B`: text, spelled `b` in the other files.
-    write(&conn, &path("1.parquet"), "acme", "1::BIGINT AS a, 'x' AS B");
+    write(
+        &conn,
+        &path("1.parquet"),
+        "acme",
+        "1::BIGINT AS a, 'x' AS B",
+    );
     // `a`: reals. `b` has no value, so it is text in the file. `c` is new.
     write(
         &conn,
@@ -251,7 +268,12 @@ fn a_view_casts_each_file_to_one_schema() {
         "2.5::DOUBLE AS a, NULL::VARCHAR AS b, 'q'::BLOB AS c",
     );
     // Same schema as file 1: one list.
-    write(&conn, &path("3.parquet"), "initech", "3::BIGINT AS a, 'z' AS B");
+    write(
+        &conn,
+        &path("3.parquet"),
+        "initech",
+        "3::BIGINT AS a, 'z' AS B",
+    );
     // `c` holds an integer here: blob and integer join to text.
     write(
         &conn,
@@ -316,7 +338,12 @@ fn a_view_with_no_value_uses_the_declared_affinity() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("1.parquet").display().to_string();
     let conn = Connection::open_in_memory().unwrap();
-    write(&conn, &path, "acme", "NULL::VARCHAR AS n, NULL::VARCHAR AS d");
+    write(
+        &conn,
+        &path,
+        "acme",
+        "NULL::VARCHAR AS n, NULL::VARCHAR AS d",
+    );
     let columns = [column("n", "INTEGER", None), column("d", "BLOB", None)];
     conn.execute_batch(&view_sql("t", &[(path, &columns[..])]))
         .unwrap();
@@ -341,7 +368,10 @@ fn a_view_quotes_names_and_paths() {
     conn.execute_batch(&view_sql("we\"ird", &[(path, &columns[..])]))
         .unwrap();
     assert_eq!(
-        texts(&conn, "SELECT CAST(\"a\"\"b\" AS VARCHAR) FROM \"we\"\"ird\""),
+        texts(
+            &conn,
+            "SELECT CAST(\"a\"\"b\" AS VARCHAR) FROM \"we\"\"ird\""
+        ),
         [["1"]]
     );
 }
@@ -351,7 +381,10 @@ fn a_view_quotes_names_and_paths() {
 #[test]
 fn a_query_becomes_a_subquery() {
     assert_eq!(wrap_query("SELECT 1"), "SELECT * FROM (\nSELECT 1\n)");
-    assert_eq!(wrap_query("SELECT 1 ;\n ;  "), "SELECT * FROM (\nSELECT 1\n)");
+    assert_eq!(
+        wrap_query("SELECT 1 ;\n ;  "),
+        "SELECT * FROM (\nSELECT 1\n)"
+    );
     // A line comment ends before the closing parenthesis.
     assert_eq!(
         wrap_query("SELECT 1 -- note"),
@@ -365,7 +398,10 @@ fn a_wrapped_statement_that_is_not_a_query_fails() {
     let target = dir.path().join("out.parquet").display().to_string();
     let conn = Connection::open_in_memory().unwrap();
     for sql in [
-        format!("COPY (SELECT 1) TO {} (FORMAT parquet)", quote_text(&target)),
+        format!(
+            "COPY (SELECT 1) TO {} (FORMAT parquet)",
+            quote_text(&target)
+        ),
         "CREATE TABLE t (a INT)".to_owned(),
         "ATTACH ':memory:' AS other".to_owned(),
         "SET threads = 1".to_owned(),
@@ -373,7 +409,12 @@ fn a_wrapped_statement_that_is_not_a_query_fails() {
         assert!(conn.execute_batch(&wrap_query(&sql)).is_err(), "{sql}");
     }
     assert!(!dir.path().join("out.parquet").exists());
-    for sql in ["SELECT 1", "FROM range(3)", "WITH t AS (SELECT 1) SELECT * FROM t", "VALUES (1)"] {
+    for sql in [
+        "SELECT 1",
+        "FROM range(3)",
+        "WITH t AS (SELECT 1) SELECT * FROM t",
+        "VALUES (1)",
+    ] {
         assert!(conn.execute_batch(&wrap_query(sql)).is_ok(), "{sql}");
     }
 }
