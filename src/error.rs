@@ -221,8 +221,14 @@ impl DuckDbError {
     }
 
     /// Returns `true` if a retry of the same call can succeed.
+    ///
+    /// It is `true` for a write conflict and for a full fleet.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
+        #[cfg(feature = "fleet")]
+        if let Self::Fleet(failure) = self {
+            return failure.error().retry_after_secs().is_some();
+        }
         self.is_conflict()
     }
 
@@ -230,6 +236,8 @@ impl DuckDbError {
     #[must_use]
     pub fn status(&self) -> StatusCode {
         match self {
+            #[cfg(feature = "fleet")]
+            Self::Fleet(failure) => failure.status(),
             Self::Timeout { .. } => StatusCode::GATEWAY_TIMEOUT,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::Cancelled | Self::ShuttingDown => StatusCode::SERVICE_UNAVAILABLE,

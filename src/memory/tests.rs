@@ -78,12 +78,27 @@ fn bad_text_gives_none() {
 }
 
 #[test]
+fn duckdb_refuses_text_with_no_unit() {
+    assert!(!duckdb_accepts("5"));
+    assert!(duckdb_accepts("5B"));
+}
+
+#[test]
 fn a_value_above_u64_gives_none() {
     assert_eq!(parse("99999999999999 TiB"), None);
     assert_eq!(parse(&format!("{}0 B", u64::MAX)), None);
 }
 
+/// Returns `true` if DuckDB accepts `text` as `memory_limit`.
+fn duckdb_accepts(text: &str) -> bool {
+    let conn = duckdb::Connection::open_in_memory().unwrap();
+    conn.execute_batch(&format!("SET memory_limit = '{text}'"))
+        .is_ok()
+}
+
 /// DuckDB shows `memory_limit` as a number and a binary unit, for example `256.0 MiB`.
+///
+/// A very small limit fails the read. Use a value of some MiB.
 fn duckdb_value(text: &str) -> Option<String> {
     let conn = duckdb::Connection::open_in_memory().unwrap();
     let set = format!("SET memory_limit = '{text}'");
@@ -121,7 +136,7 @@ proptest! {
         let text = format!("{number}{}{unit}", if space { " " } else { "" });
         let ours = parse(&text);
         prop_assert!(ours.is_some(), "{}", text);
-        prop_assert!(duckdb_value(&text).is_some(), "{}", text);
+        prop_assert!(duckdb_accepts(&text), "{}", text);
     }
 
     #[test]

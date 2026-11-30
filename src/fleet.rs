@@ -25,20 +25,19 @@
 //!   a role that opens a database must also close it.
 
 use std::borrow::Cow;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use autumn_web::app::AppBuilder;
 use autumn_web::config::{DatabaseFleetConfig, Env};
-use std::future::Future;
-use std::pin::Pin;
-
 use autumn_web::db::fleet::{DatabaseFleet, FleetDatabase, FleetError, FleetLifecycle};
 use autumn_web::db::fleet_engine::{FleetEngine, ShipMode};
 use autumn_web::db::fleet_ownership::{FleetOwnership, OWNERSHIP_INDICATOR, OwnerId, SlotRange};
 use autumn_web::fleet::FleetLease;
-use autumn_web::fleet_layout::FleetDbKey;
+use autumn_web::fleet_layout::{FleetDbKey, FleetMode};
 use autumn_web::lock::FencingToken;
 use autumn_web::plugin::Plugin;
 use autumn_web::reexports::tokio_util::sync::CancellationToken;
@@ -78,7 +77,12 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 4;
 /// [`DEFAULT_MAX_CONNECTIONS`].
 #[must_use]
 pub fn instance_defaults() -> DuckDbConfig {
-    DuckDbConfig::default()
+    DuckDbConfig {
+        threads: Some(DEFAULT_THREADS),
+        memory_limit: Some(DEFAULT_MEMORY_LIMIT.to_owned()),
+        max_connections: DEFAULT_MAX_CONNECTIONS,
+        ..DuckDbConfig::default()
+    }
 }
 
 /// A rebuild hook: it fills a new database from the tenant source.
@@ -111,13 +115,18 @@ impl DuckDbEngine {
     /// Makes an engine that opens each file with `template`. The fleet sets the path.
     #[must_use]
     pub fn new(template: DuckDbConfig) -> Self {
+        let resident_bytes = template
+            .memory_limit
+            .as_deref()
+            .and_then(crate::memory::parse)
+            .unwrap_or(DEFAULT_RESIDENT_BYTES);
         Self {
             template,
             setups: Vec::new(),
             rebuilds: Vec::new(),
             metrics: Arc::default(),
-            ship_every: Some(DEFAULT_SHIP_EVERY),
-            resident_bytes: DEFAULT_RESIDENT_BYTES,
+            ship_every: None,
+            resident_bytes,
         }
     }
 
@@ -146,7 +155,8 @@ impl DuckDbEngine {
 
     /// Sets the memory that the fleet counts for one open database.
     ///
-    /// Set it near the DuckDB `memory_limit`. The fleet budget closes idle databases with it.
+    /// The default is the `memory_limit` of the template in bytes, else [`DEFAULT_RESIDENT_BYTES`].
+    /// The fleet budget closes idle databases with it.
     #[must_use]
     pub const fn resident_bytes(mut self, bytes: u64) -> Self {
         self.resident_bytes = bytes;
@@ -168,24 +178,156 @@ impl DuckDbEngine {
         config.path = path.display().to_string();
         config
     }
+
+    /// Opens the file, stamps it and, for a new file, runs the rebuild hooks.
+    ///
+    /// A failure closes the database. It also deletes a new file, so the next open tries again.
+    async fn open_stamped(
+        &self,
+        key: &FleetDbKey,
+        path: &Path,
+        epoch: u64,
+        created: bool,
+    ) -> Result<DuckDb, FleetError> {
+        let db = DuckDb::open_with(
+            self.config_for(path),
+            self.setups.clone(),
+            Arc::clone(&self.metrics),
+        )
+        .await
+        .map_err(engine_error("open database"))?;
+        let name = key.name();
+        let stamped = db
+            .exclusive(move |conn| Ok(stamp(conn, &name, epoch)?))
+            .await
+            .map_err(engine_error("stamp database"))
+            .and_then(|stamped| stamped);
+        let ready = match stamped {
+            Ok(()) if created => self.run_rebuilds(key, &db).await,
+            other => other,
+        };
+        if let Err(err) = ready {
+            close_blocking(&db).await;
+            if created {
+                let path = path.to_path_buf();
+                if let Err(undo) = blocking("delete database", move || remove_files(&path)).await {
+                    tracing::warn!(%undo, "a new DuckDB fleet file was not deleted");
+                }
+            }
+            return Err(err);
+        }
+        Ok(db)
+    }
+
+    async fn run_rebuilds(&self, key: &FleetDbKey, db: &DuckDb) -> Result<(), FleetError> {
+        for hook in &self.rebuilds {
+            hook(key.clone(), db.clone())
+                .await
+                .map_err(|err| FleetError::Unavailable {
+                    name: key.name(),
+                    detail: format!("a rebuild hook failed: {}", safe_text(&err)),
+                })?;
+        }
+        Ok(())
+    }
 }
 
 impl std::fmt::Debug for DuckDbEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DuckDbEngine")
             .field("setups", &self.setups.len())
+            .field("rebuilds", &self.rebuilds.len())
             .field("ship_every", &self.ship_every)
             .field("resident_bytes", &self.resident_bytes)
             .finish_non_exhaustive()
     }
 }
 
+/// The text of `err` for a fleet error: the DuckDB class only, never the DuckDB message.
+fn safe_text(err: &DuckDbError) -> String {
+    err.class().map_or_else(|| err.to_string(), str::to_owned)
+}
+
 /// Makes an I/O fleet error. The text has the error class only, not the DuckDB message.
 fn engine_error(op: &'static str) -> impl FnOnce(DuckDbError) -> FleetError {
     move |err| FleetError::Io {
         op,
-        detail: err.class().map_or_else(|| err.to_string(), str::to_owned),
+        detail: safe_text(&err),
     }
+}
+
+/// Runs file work on a blocking thread.
+async fn blocking<T: Send + 'static>(
+    op: &'static str,
+    work: impl FnOnce() -> Result<T, FleetError> + Send + 'static,
+) -> Result<T, FleetError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|_| FleetError::Io {
+            op,
+            detail: "the blocking task stopped".to_owned(),
+        })?
+}
+
+/// Closes `db` on a blocking thread: the close can run `CHECKPOINT`.
+async fn close_blocking(db: &DuckDb) {
+    let db = db.clone();
+    if tokio::task::spawn_blocking(move || db.close_now())
+        .await
+        .is_err()
+    {
+        tracing::warn!("the DuckDB close task stopped");
+    }
+}
+
+/// Makes the directory of `path`. Returns `true` if no file is at `path`.
+fn prepare(path: &Path) -> Result<bool, FleetError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(io_error("create directory"))?;
+    }
+    Ok(!path.is_file())
+}
+
+/// Deletes the file at `path` and its `.wal` file. Returns `false` if no file was there.
+fn remove_files(path: &Path) -> Result<bool, FleetError> {
+    let removed = match std::fs::remove_file(path) {
+        Ok(()) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(io_error("delete database")(err)),
+    };
+    match std::fs::remove_file(wal_of(path)) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(io_error("delete database")(err)),
+    }
+    Ok(removed)
+}
+
+/// Reads the epoch stamp of the file at `path`. A file with no identity table has no stamp.
+fn read_stamp(path: &Path) -> Result<Option<u64>, FleetError> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let read = || -> duckdb::Result<Option<u64>> {
+        let flags = duckdb::Config::default().access_mode(duckdb::AccessMode::ReadOnly)?;
+        let conn = Connection::open_with_flags(path, flags)?;
+        let known: i64 = conn.query_row(
+            "SELECT count(*) FROM duckdb_tables() \
+             WHERE schema_name = 'autumn_fleet' AND table_name = 'identity'",
+            [],
+            |row| row.get(0),
+        )?;
+        if known == 0 {
+            return Ok(None);
+        }
+        let mut statement = conn.prepare("SELECT epoch FROM autumn_fleet.identity")?;
+        let mut rows = statement.query([])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(row.get(0)?)),
+            None => Ok(None),
+        }
+    };
+    read().map_err(|err| engine_error("read epoch stamp")(DuckDbError::from(err)))
 }
 
 fn io_error(op: &'static str) -> impl FnOnce(std::io::Error) -> FleetError {
@@ -264,35 +406,10 @@ impl FleetEngine for DuckDbEngine {
         path: &Path,
         epoch: Option<FencingToken>,
     ) -> Result<DuckDb, FleetError> {
-        if let Some(parent) = path.parent() {
-            let parent = parent.to_path_buf();
-            tokio::task::spawn_blocking(move || std::fs::create_dir_all(parent))
-                .await
-                .map_err(|_| FleetError::Io {
-                    op: "create directory",
-                    detail: "the blocking task stopped".to_owned(),
-                })?
-                .map_err(io_error("create directory"))?;
-        }
-        let db = DuckDb::open_with(
-            self.config_for(path),
-            self.setups.clone(),
-            Arc::clone(&self.metrics),
-        )
-        .await
-        .map_err(engine_error("open database"))?;
-        let name = key.name();
+        let file = path.to_path_buf();
+        let created = blocking("create directory", move || prepare(&file)).await?;
         let epoch = epoch.map_or(0, FencingToken::get);
-        let stamped = db
-            .exclusive(move |conn| Ok(stamp(conn, &name, epoch)?))
-            .await
-            .map_err(engine_error("stamp database"))
-            .and_then(|stamped| stamped);
-        if let Err(err) = stamped {
-            db.close_now();
-            return Err(err);
-        }
-        Ok(db)
+        self.open_stamped(key, path, epoch, created).await
     }
 
     fn close(&self, handle: &DuckDb) {
@@ -317,13 +434,10 @@ impl FleetEngine for DuckDbEngine {
         let source = path.to_path_buf();
         let target = copy.clone();
         if handle.is_closed() {
-            tokio::task::spawn_blocking(move || std::fs::copy(source, target))
-                .await
-                .map_err(|_| FleetError::Io {
-                    op: "snapshot database",
-                    detail: "the blocking task stopped".to_owned(),
-                })?
-                .map_err(io_error("snapshot database"))?;
+            blocking("snapshot database", move || {
+                std::fs::copy(source, target).map_err(io_error("snapshot database"))
+            })
+            .await?;
         } else {
             handle
                 .exclusive(move |root| {
@@ -338,17 +452,7 @@ impl FleetEngine for DuckDbEngine {
     }
 
     fn remove(&self, _key: &FleetDbKey, path: &Path) -> Result<bool, FleetError> {
-        let removed = match std::fs::remove_file(path) {
-            Ok(()) => true,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-            Err(err) => return Err(io_error("delete database")(err)),
-        };
-        match std::fs::remove_file(wal_of(path)) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(io_error("delete database")(err)),
-        }
-        Ok(removed)
+        remove_files(path)
     }
 
     fn resident_bytes(&self, _handle: &DuckDb) -> u64 {
@@ -369,29 +473,22 @@ impl FleetEngine for DuckDbEngine {
     }
 
     fn epoch_stamp(&self, _key: &FleetDbKey, path: &Path) -> Result<Option<u64>, FleetError> {
-        if !path.is_file() {
-            return Ok(None);
-        }
-        let read = || -> duckdb::Result<Option<u64>> {
-            let flags = duckdb::Config::default().access_mode(duckdb::AccessMode::ReadOnly)?;
-            let conn = Connection::open_with_flags(path, flags)?;
-            let known: i64 = conn.query_row(
-                "SELECT count(*) FROM duckdb_tables() \
-                 WHERE schema_name = 'autumn_fleet' AND table_name = 'identity'",
-                [],
-                |row| row.get(0),
-            )?;
-            if known == 0 {
-                return Ok(None);
-            }
-            let mut statement = conn.prepare("SELECT epoch FROM autumn_fleet.identity")?;
-            let mut rows = statement.query([])?;
-            match rows.next()? {
-                Some(row) => Ok(Some(row.get(0)?)),
-                None => Ok(None),
-            }
-        };
-        read().map_err(|err| engine_error("read epoch stamp")(DuckDbError::from(err)))
+        read_stamp(path)
+    }
+
+    async fn rebuild(&self, key: &FleetDbKey, path: &Path) -> Result<(), FleetError> {
+        // Keep the stamp: a rebuild never lowers it. A file with no readable stamp counts as 0.
+        let file = path.to_path_buf();
+        let epoch = blocking("rebuild database", move || {
+            let epoch = read_stamp(&file).ok().flatten().unwrap_or(0);
+            remove_files(&file)?;
+            prepare(&file)?;
+            Ok(epoch)
+        })
+        .await?;
+        let db = self.open_stamped(key, path, epoch, true).await?;
+        close_blocking(&db).await;
+        Ok(())
     }
 }
 
@@ -418,6 +515,28 @@ impl FleetDuckDb {
     }
 }
 
+impl std::ops::Deref for FleetDuckDb {
+    type Target = DuckDb;
+
+    fn deref(&self) -> &DuckDb {
+        self.0.handle()
+    }
+}
+
+impl axum::extract::FromRequestParts<AppState> for FleetDuckDb {
+    type Rejection = AutumnError;
+
+    async fn from_request_parts(
+        parts: &mut http::request::Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        autumn_web::fleet::resolve::<DuckDbEngine>(parts, state)
+            .await
+            .map(Self)
+            .map_err(|err| DuckDbError::from(err).into_autumn())
+    }
+}
+
 /// A [`FleetError`] in a [`DuckDbError::Fleet`]. It keeps the Autumn status.
 ///
 /// The debug text shows the status only.
@@ -437,9 +556,15 @@ impl FleetFailure {
         self.0.http_status()
     }
 
-    /// Converts to the [`AutumnError`] of Autumn core.
+    /// Converts to the [`AutumnError`] of Autumn core: the fleet status and `Retry-After`.
+    ///
+    /// A shared error (a clone is alive) keeps the status but has no `Retry-After`.
     pub(crate) fn into_autumn(self) -> AutumnError {
-        AutumnError::internal_server_error(self)
+        let status = self.status();
+        match Arc::try_unwrap(self.0) {
+            Ok(err) => AutumnError::from(err),
+            Err(shared) => AutumnError::internal_server_error(Self(shared)).with_status(status),
+        }
     }
 }
 
@@ -471,40 +596,141 @@ impl From<FleetError> for DuckDbError {
     }
 }
 
-/// Makes `sidecar` follow the keys of `primary`.
+/// Makes `sidecar` follow the keys of `primary`, for example a `SQLite` fleet.
+///
+/// - The sidecar shares the slot ownership of `primary`. It never claims slots.
+///   Attach it after the ownership of `primary` starts.
+/// - An open of a `primary` database also opens the sidecar database, on a task.
+/// - `release` closes the sidecar database. `on_delete` deletes it.
+///
+/// Attach before the first open of `primary`.
 ///
 /// # Errors
 ///
-/// Returns [`FleetError::Io`] if the fleets share a root, or have other modes.
+/// Returns [`FleetError::Io`] if the fleets have other modes, share a root, or have other ownership.
 pub fn attach_sidecar<E: FleetEngine>(
     primary: &DatabaseFleet<E>,
     sidecar: &DatabaseFleet<DuckDbEngine>,
 ) -> Result<(), FleetError> {
-    let _ = (primary, sidecar);
+    let refuse = |detail: String| FleetError::Io {
+        op: "attach the DuckDB sidecar",
+        detail,
+    };
+    if primary.mode() != sidecar.mode() {
+        return Err(refuse(format!(
+            "the sidecar mode {:?} is not the primary mode {:?}",
+            sidecar.mode(),
+            primary.mode()
+        )));
+    }
+    let canonical =
+        |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if canonical(primary.root()) == canonical(sidecar.root()) {
+        return Err(refuse(
+            "the sidecar root must not be the primary root".to_owned(),
+        ));
+    }
+    if let Some(ownership) = primary.ownership() {
+        match sidecar.ownership() {
+            Some(own) if Arc::ptr_eq(own, ownership) => {}
+            Some(_) => {
+                return Err(refuse(
+                    "the sidecar has its own ownership: remove it".to_owned(),
+                ));
+            }
+            None => sidecar.install_ownership(Arc::clone(ownership))?,
+        }
+    }
+    primary.add_lifecycle(Arc::new(DuckDbSidecar {
+        duck: sidecar.clone(),
+    }));
     Ok(())
 }
 
-/// Starts a task that closes the sidecar databases of lost slots.
+/// The longest time between two fence checks of a sidecar.
+const FENCE_EVERY: Duration = Duration::from_secs(1);
+
+/// Starts a task that closes the sidecar databases of lost slots, until `stop`.
 ///
+/// Each open also checks the owner. This task closes the databases that are open already.
 /// Returns `None` if the sidecar has no ownership.
 #[must_use]
 pub fn spawn_sidecar_fence(
     sidecar: DatabaseFleet<DuckDbEngine>,
     stop: CancellationToken,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    let _ = (sidecar, stop);
-    None
+    let ownership = Arc::clone(sidecar.ownership()?);
+    Some(tokio::spawn(async move {
+        loop {
+            let fenced = sidecar.fence_unowned();
+            if fenced > 0 {
+                tracing::warn!(fenced, "the DuckDB sidecar closed databases of lost slots");
+            }
+            let tick = tokio::time::Instant::now() + FENCE_EVERY;
+            let wake = ownership.next_lapse().map_or(tick, |lapse| lapse.min(tick));
+            tokio::select! {
+                () = stop.cancelled() => break,
+                () = tokio::time::sleep_until(wake) => {}
+            }
+        }
+    }))
 }
 
 /// The lifecycle hooks of a DuckDB sidecar on a primary fleet. See [`attach_sidecar`].
+///
+/// `on_open` runs on a blocking thread. `release` and `on_delete` run on an async thread.
+/// So each hook starts its work on a task and does not wait.
 struct DuckDbSidecar {
     duck: DatabaseFleet<DuckDbEngine>,
 }
 
+impl DuckDbSidecar {
+    /// Runs `work` on the sidecar database of `name`, on a task.
+    fn spawn<F, Fut>(&self, op: &'static str, name: String, work: F)
+    where
+        F: FnOnce(DatabaseFleet<DuckDbEngine>, FleetDbKey) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), FleetError>> + Send + 'static,
+    {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::warn!(op, "the DuckDB sidecar has no Tokio runtime");
+            return;
+        };
+        let duck = self.duck.clone();
+        runtime.spawn(async move {
+            let done = match duck.key_for_name(&name) {
+                Ok(key) => work(duck, key).await,
+                Err(err) => Err(err),
+            };
+            if let Err(err) = done {
+                tracing::warn!(
+                    op,
+                    status = err.http_status().as_u16(),
+                    "a DuckDB sidecar step failed"
+                );
+            }
+        });
+    }
+}
+
 impl<E: FleetEngine> FleetLifecycle<E> for DuckDbSidecar {
     fn on_open(&self, db: &FleetDatabase<E>) -> Result<(), String> {
-        let _ = (db, &self.duck);
+        self.spawn("open", db.key().name(), |duck, key| async move {
+            duck.open(&key).await.map(drop)
+        });
         Ok(())
+    }
+
+    fn release(&self, key: &FleetDbKey) {
+        self.spawn("close", key.name(), |duck, key| async move {
+            duck.close(&key).await;
+            Ok(())
+        });
+    }
+
+    fn on_delete(&self, key: &FleetDbKey) {
+        self.spawn("delete", key.name(), |duck, key| async move {
+            duck.delete(&key).await.map(drop)
+        });
     }
 }
 
@@ -514,29 +740,15 @@ type Follow =
 
 /// Makes the [`Follow`] of a primary fleet of engine `E`.
 fn follow<E: FleetEngine>() -> Follow {
-    Box::new(|_, _| Err("no primary fleet".to_owned()))
-}
-
-impl std::ops::Deref for FleetDuckDb {
-    type Target = DuckDb;
-
-    fn deref(&self) -> &DuckDb {
-        self.0.handle()
-    }
-}
-
-impl axum::extract::FromRequestParts<AppState> for FleetDuckDb {
-    type Rejection = AutumnError;
-
-    async fn from_request_parts(
-        parts: &mut http::request::Parts,
-        state: &AppState,
-    ) -> Result<Self, Self::Rejection> {
-        autumn_web::fleet::resolve::<DuckDbEngine>(parts, state)
-            .await
-            .map(Self)
-            .map_err(AutumnError::from)
-    }
+    Box::new(|state, sidecar| {
+        let primary = autumn_web::fleet::fleet_of::<E>(state).ok_or_else(|| {
+            format!(
+                "the sidecar found no primary fleet of {}",
+                std::any::type_name::<E>()
+            )
+        })?;
+        attach_sidecar(&primary, sidecar).map_err(|err| err.to_string())
+    })
 }
 
 /// The configuration of a DuckDB fleet.
@@ -576,12 +788,14 @@ pub struct DuckDbFleetConfig {
 }
 
 impl DuckDbFleetConfig {
-    /// Makes a configuration with `fleet`, the default engine and the default limits.
+    /// Makes a configuration with `fleet`, [`instance_defaults`] and rebuild mode.
+    ///
+    /// With no `path` in `fleet`, the path is `{bucket}/{tenant}.duckdb` or `{bucket}/slot-{slot}.duckdb`.
     #[must_use]
     pub fn new(fleet: DatabaseFleetConfig) -> Self {
         Self {
-            fleet,
-            engine: DuckDbConfig::default(),
+            fleet: with_duckdb_path(fleet),
+            engine: instance_defaults(),
             ship_every: None,
             resident_bytes: None,
         }
@@ -631,12 +845,22 @@ impl DuckDbFleetConfig {
             ConfigError(format!("[{section}] {key}: {err}"))
         };
         let engine = match table.remove("engine") {
-            None => DuckDbConfig::default(),
-            Some(toml::Value::Table(engine)) => {
+            None => instance_defaults(),
+            Some(toml::Value::Table(mut engine)) => {
                 if engine.contains_key("path") {
                     return Err(ConfigError(format!(
                         "{section}.engine.path must not be set: the fleet sets the path"
                     )));
+                }
+                engine
+                    .entry("threads")
+                    .or_insert_with(|| i64::from(DEFAULT_THREADS).into());
+                engine
+                    .entry("memory_limit")
+                    .or_insert_with(|| DEFAULT_MEMORY_LIMIT.into());
+                if !engine.contains_key("max_connections") {
+                    let max = i64::try_from(DEFAULT_MAX_CONNECTIONS).unwrap_or(i64::MAX);
+                    engine.insert("max_connections".to_owned(), max.into());
                 }
                 toml::Value::Table(engine)
                     .try_into()
@@ -644,8 +868,17 @@ impl DuckDbFleetConfig {
             }
             Some(_) => return Err(ConfigError(format!("{section}.engine must be a table"))),
         };
+        let generations = match table.remove("ship_mode") {
+            None => false,
+            Some(toml::Value::String(mode)) if mode == "rebuild" => false,
+            Some(toml::Value::String(mode)) if mode == "generations" => true,
+            Some(_) => return Err(bad("ship_mode", &"must be \"rebuild\" or \"generations\"")),
+        };
         let ship_every = match table.remove("ship_every_secs") {
-            None => None,
+            None => generations.then_some(DEFAULT_SHIP_EVERY),
+            Some(_) if !generations => {
+                return Err(bad("ship_every_secs", &"needs ship_mode = \"generations\""));
+            }
             Some(value) => Some(Duration::from_secs(
                 value
                     .as_integer()
@@ -666,7 +899,7 @@ impl DuckDbFleetConfig {
             .try_into()
             .map_err(|err| bad("fleet", &err))?;
         let config = Self {
-            fleet,
+            fleet: with_duckdb_path(fleet),
             engine,
             ship_every,
             resident_bytes,
@@ -695,6 +928,18 @@ impl DuckDbFleetConfig {
         if self.ship_every.is_some_and(|every| every.is_zero()) {
             return fail("ship_every_secs", "must be 1 or more");
         }
+        let sized = self
+            .engine
+            .memory_limit
+            .as_deref()
+            .and_then(crate::memory::parse)
+            .is_some();
+        if self.resident_bytes.is_none() && !sized {
+            return fail(
+                "resident_bytes",
+                "must be set when engine.memory_limit is not a size, for example \"256MiB\"",
+            );
+        }
         if self.engine.access_mode == AccessMode::ReadOnly {
             return fail(
                 "engine.access_mode",
@@ -718,6 +963,18 @@ impl DuckDbFleetConfig {
         }
         engine
     }
+}
+
+/// Sets the DuckDB file name in a fleet configuration with no `path`.
+fn with_duckdb_path(mut fleet: DatabaseFleetConfig) -> DatabaseFleetConfig {
+    if fleet.path.is_none() {
+        let path = match fleet.mode {
+            FleetMode::Tenant => "{bucket}/{tenant}.duckdb",
+            FleetMode::Slot => "{bucket}/slot-{slot}.duckdb",
+        };
+        fleet.path = Some(path.to_owned());
+    }
+    fleet
 }
 
 fn env_prefix(section: &str) -> String {
@@ -744,17 +1001,25 @@ struct FleetRuntime {
     fleet: DatabaseFleet<DuckDbEngine>,
     stop: CancellationToken,
     maintenance: tokio::task::JoinHandle<()>,
-    ownership: Option<(CancellationToken, tokio::task::JoinHandle<()>)>,
+    ownership: Option<OwnershipTask>,
+}
+
+/// The ownership loop of a fleet, or the fence task of a sidecar.
+struct OwnershipTask {
+    stop: CancellationToken,
+    handle: tokio::task::JoinHandle<()>,
+    /// `true` if the fleet claimed its slots. A sidecar does not release the slots of its primary.
+    release: bool,
 }
 
 impl FleetRuntime {
     async fn shutdown(self) {
         self.stop.cancel();
         let _ = self.maintenance.await;
-        if let Some((stop, handle)) = self.ownership {
-            stop.cancel();
-            let _ = handle.await;
-            if self.fleet.release_ownership().await {
+        if let Some(task) = self.ownership {
+            task.stop.cancel();
+            let _ = task.handle.await;
+            if task.release && self.fleet.release_ownership().await {
                 tracing::info!("the DuckDB fleet released its slot ranges");
             }
         }
@@ -881,11 +1146,30 @@ async fn start(
     engine: DuckDbEngine,
     follow: Option<&Follow>,
 ) -> Result<FleetRuntime, String> {
-    let _ = follow;
-    let fleet = DatabaseFleet::with_engine(&config.fleet, engine).map_err(|e| e.to_string())?;
-    let ownership = match &config.fleet.ownership {
-        None => None,
-        Some(settings) => {
+    let mut settings = config.fleet.clone();
+    if follow.is_some() {
+        if settings.ownership.is_some() {
+            return Err(
+                "a sidecar uses the ownership of its primary fleet: remove the ownership section"
+                    .to_owned(),
+            );
+        }
+        // A sidecar always makes a missing file. The rebuild hooks fill it.
+        settings.create_on_demand = Some(true);
+    }
+    let fleet = DatabaseFleet::with_engine(&settings, engine).map_err(|e| e.to_string())?;
+    let ownership = match (follow, &config.fleet.ownership) {
+        (Some(follow), _) => {
+            follow(state, &fleet)?;
+            let stop = CancellationToken::new();
+            spawn_sidecar_fence(fleet.clone(), stop.clone()).map(|handle| OwnershipTask {
+                stop,
+                handle,
+                release: false,
+            })
+        }
+        (None, None) => None,
+        (None, Some(settings)) => {
             let store = autumn_web::fleet::ownership_store(state)
                 .ok_or("fleet ownership needs a control database or a fleet_ownership_store")?;
             store.ensure_schema().await.map_err(|e| e.to_string())?;
@@ -918,7 +1202,11 @@ async fn start(
             }
             let stop = CancellationToken::new();
             let handle = fleet.spawn_ownership(stop.clone());
-            Some((stop, handle))
+            Some(OwnershipTask {
+                stop,
+                handle,
+                release: true,
+            })
         }
     };
     let stop = CancellationToken::new();

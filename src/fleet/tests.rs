@@ -755,7 +755,7 @@ impl Source {
                         .rows
                         .lock()
                         .unwrap()
-                        .get(&key.name())
+                        .get(key.tenant().map_or("", |id| id.as_str()))
                         .cloned()
                         .unwrap_or_default();
                     for value in values {
@@ -892,17 +892,15 @@ fn a_full_fleet_gives_retry_after() {
     });
     assert!(err.is_retryable());
     assert_eq!(err.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    // A shared error keeps the status but not the header.
     let shared = err.clone();
+    let response = shared.into_autumn().into_response();
+    assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    assert!(response.headers().get("retry-after").is_none());
+    // The last copy gives the Autumn core error, with the header.
     let response = err.into_autumn().into_response();
     assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(response.headers().get("retry-after").unwrap(), "4");
-    // A shared error keeps the status but not the header.
-    let again = shared.clone();
-    assert_eq!(
-        shared.into_autumn().status(),
-        http::StatusCode::SERVICE_UNAVAILABLE
-    );
-    drop(again);
 }
 
 // ── Isolation ───────────────────────────────────────────────────────────────
@@ -955,7 +953,7 @@ async fn eventually(mut done: impl FnMut() -> bool) -> bool {
     done()
 }
 
-/// A SQLite primary fleet and a DuckDB sidecar fleet in one app state.
+/// A `SQLite` primary fleet and a DuckDB sidecar fleet in one app state.
 struct Pair {
     primary: DatabaseFleet<SqliteEngine>,
     duck: DatabaseFleet<DuckDbEngine>,
