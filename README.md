@@ -284,6 +284,68 @@ max_connections = 4                  # the fleet default
 - All other rules stay. Each call runs on a blocking thread and has a deadline with an interrupt. Each call gets a new connection. External access stays off. The plugin locks the configuration.
 - The engine passes the Autumn fleet conformance kit (`autumn_web::plugin_conformance::fleet`).
 
+## A Parquet fleet lake
+
+The `lake` feature gives `ParquetLakeSink`, a sink for the Autumn `LakeSink` seam. It turns the replicas of a SQLite fleet into a Parquet lake. DuckDB queries the lake. The feature needs the `sqlite` feature of `autumn-web`: it turns it on.
+
+```toml
+[dependencies]
+autumn-plugin-duckdb = { version = "0.4", features = ["lake"] }
+```
+
+```rust,no_run
+# #[cfg(feature = "lake")]
+# mod example {
+use std::sync::Arc;
+
+use autumn_plugin_duckdb::lake::ParquetLakeSink;
+use autumn_plugin_duckdb::DuckDbConfig;
+use autumn_web::db::fleet::DatabaseFleet;
+use autumn_web::replication::ReplicaDestination;
+
+/// `destination` is the replica destination of the fleet replication.
+pub async fn tenant_counts(
+    fleet: &DatabaseFleet,
+    destination: Arc<dyn ReplicaDestination>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // The core lake runs the inclusion rule. It reads the tombstones of the fleet.
+    let lake = fleet.lake()?;
+    let mut config = DuckDbConfig::default();
+    config.memory_limit = Some("1GiB".to_owned());
+    let sink = ParquetLakeSink::open(destination, "app/prod/lake/parquet")
+        .await?
+        .with_config(config)?;
+    let load = lake.load(sink).await?;
+    let counts = load
+        .lake
+        .query("SELECT _autumn_tenant, count(*) AS n FROM notes GROUP BY 1 ORDER BY 1")
+        .fetch()
+        .await?;
+    println!("{} tenants, {} skipped", counts.len(), load.skipped.len());
+    Ok(())
+}
+# }
+# fn main() {}
+```
+
+What the sink does:
+
+- Core runs the inclusion rule. A tombstoned or purged tenant never reaches the sink. The next load deletes its files.
+- The sink writes one Parquet file for each member and table: `<prefix>/data/<table>/_autumn_tenant=<id>/_autumn_date=<date>/<state>.parquet`. A slot member uses `_autumn_slot=<slot>`. The date is the UTC date of the replica state.
+- It keeps one manifest for each member and generation: `<prefix>/manifests/<kind>/<name>/<state>.json`. The manifests are the catalog. There is no DuckLake and no catalog database.
+- A load exports only changed members. A member with the same replica state keeps its files.
+- Each row has `_autumn_tenant`. A tenant member gives its id. A slot member gives the `tenant_id` column of the row, or `NULL`. So the sink takes slot fleets.
+- After each load, the sink deletes each key under its prefix that no manifest names. Use one loader for each prefix.
+
+Queries:
+
+- `ParquetLake::query` gives a `DuckDbQuery`. The deadline, the interrupt, the row limit, the byte limit and `memory_limit` of the `DuckDbConfig` apply.
+- Each table is a view. The first column is `_autumn_tenant`.
+- Send one query: `SELECT`, `WITH`, `VALUES` or `FROM`. The lake puts it in a subquery, so it cannot write files or change settings.
+- External access stays off. The sink downloads the files into a private scratch directory, and `allowed_directories` names only that directory. `read_in_place(root)` reads the files of a `FileDestination` at `root` with no copy.
+
+Types: SQLite types are dynamic, Parquet types are fixed. A column gets the type of its stored values. Integers give `BIGINT`, reals give `DOUBLE`, text gives `VARCHAR` and blobs give `BLOB`. Integers and reals give `DOUBLE`. Other mixes give `VARCHAR`. A view casts each file to one type for each column. DuckDB sums a `BIGINT` column as a `HUGEINT`.
+
 ## Operations
 
 - Readiness: the `duckdb` indicator runs `SELECT 1` on the root connection. It stays up when all connections are in use.

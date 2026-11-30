@@ -43,6 +43,7 @@
 //!   A statement that is not a query then fails in DuckDB.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use autumn_web::db::fleet_lake::LakeGeneration;
 use autumn_web::fleet_layout::FleetDbKey;
@@ -182,7 +183,7 @@ pub(crate) fn segment(text: &str) -> String {
         if byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-' {
             out.push(char::from(byte));
         } else {
-            out.push_str(&format!("%{byte:02X}"));
+            let _ = write!(out, "%{byte:02X}");
         }
     }
     out
@@ -264,9 +265,9 @@ pub(crate) fn quote_text(text: &str) -> String {
 pub(crate) fn view_sql(name: &str, files: &[(String, &[ColumnFile])]) -> String {
     let columns = view_columns(files);
     // Files with one schema share one list. The groups keep the order of first use.
-    let mut groups: Vec<(Vec<(&str, LakeType)>, Vec<&str>)> = Vec::new();
+    let mut groups: Vec<(Schema<'_>, Vec<&str>)> = Vec::new();
     for (path, file) in files {
-        let schema: Vec<(&str, LakeType)> = file
+        let schema: Schema<'_> = file
             .iter()
             .map(|column| (column.name.as_str(), column.physical()))
             .collect();
@@ -308,6 +309,9 @@ pub(crate) fn view_sql(name: &str, files: &[(String, &[ColumnFile])]) -> String 
     )
 }
 
+/// The column names and the file types of one Parquet file.
+type Schema<'a> = Vec<(&'a str, LakeType)>;
+
 /// One column of a view.
 struct ViewColumn {
     name: String,
@@ -316,33 +320,27 @@ struct ViewColumn {
 
 /// The columns of a view, in the order of first use. See the module contract.
 fn view_columns(files: &[(String, &[ColumnFile])]) -> Vec<ViewColumn> {
-    // Lower case name to (first spelling, first declared type, joined type).
+    // The first spelling and the first declared type win. The stored types join.
     let mut order: Vec<String> = Vec::new();
-    let mut seen: BTreeMap<String, (String, String, Option<LakeType>)> = BTreeMap::new();
+    let mut seen: BTreeMap<String, (&ColumnFile, Option<LakeType>)> = BTreeMap::new();
     for column in files.iter().flat_map(|(_, file)| file.iter()) {
         let lower = column.name.to_ascii_lowercase();
-        match seen.get_mut(&lower) {
-            Some((_, _, kind)) => {
-                *kind = match (*kind, column.stored) {
-                    (Some(a), Some(b)) => Some(a.join(b)),
-                    (a, b) => a.or(b),
-                };
-            }
-            None => {
-                order.push(lower.clone());
-                seen.insert(
-                    lower,
-                    (column.name.clone(), column.declared.clone(), column.stored),
-                );
-            }
+        if let Some((_, kind)) = seen.get_mut(&lower) {
+            *kind = match (*kind, column.stored) {
+                (Some(a), Some(b)) => Some(a.join(b)),
+                (a, b) => a.or(b),
+            };
+        } else {
+            order.push(lower.clone());
+            seen.insert(lower, (column, column.stored));
         }
     }
     order
-        .into_iter()
-        .filter_map(|lower| seen.remove(&lower))
-        .map(|(name, declared, kind)| ViewColumn {
-            name,
-            kind: kind.unwrap_or_else(|| affinity_type(&declared)),
+        .iter()
+        .filter_map(|lower| seen.get(lower))
+        .map(|(first, kind)| ViewColumn {
+            name: first.name.clone(),
+            kind: kind.unwrap_or_else(|| affinity_type(&first.declared)),
         })
         .collect()
 }

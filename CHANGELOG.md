@@ -4,6 +4,12 @@
 
 ### Added
 
+- Feature `lake`: `ParquetLakeSink`, a sink for the Autumn `LakeSink` seam.
+  It writes the replicas of a SQLite fleet as Parquet files under its own
+  prefix, with one manifest per member and generation. A load exports only
+  changed members. It takes slot fleets. `ParquetLake::query` runs DuckDB
+  over the files with the plugin deadline, interrupt, limits and
+  `memory_limit`.
 - A DuckDB fleet can be a sidecar of another fleet, for example the SQLite
   fleet: `DuckDbFleetPlugin::sidecar_of` and `attach_sidecar`. The DuckDB
   file follows the keys and the slot ownership of that fleet. A delete of the

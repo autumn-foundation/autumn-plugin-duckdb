@@ -150,6 +150,8 @@ Ideas 1 to 23. Idea 29 is in scope through the fleet. See section 8.
 | `metrics` | glue | Counters and the metrics source. |
 | `memory` | pure | Parses DuckDB memory text, for example `256MiB`, into bytes. |
 | `fleet` | glue | `DuckDbEngine`, `DuckDbFleetPlugin`, `FleetDuckDb` and the sidecar (feature `fleet`). |
+| `catalog` | pure | Keys, manifests, column types and view SQL of the Parquet lake (feature `lake`). |
+| `lake` | glue | `ParquetLakeSink` and `ParquetLake` (feature `lake`). |
 
 ## 6. TDD plan
 

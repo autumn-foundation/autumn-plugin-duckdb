@@ -129,9 +129,9 @@ fn host(mode: FleetMode, retention: Duration) -> Host {
                 database_path: PathBuf::new(),
                 root: BASE.to_owned(),
                 sync_interval: Duration::from_secs(1),
-                snapshot_interval: Duration::from_secs(3600),
+                snapshot_interval: Duration::from_hours(1),
                 max_wal_bytes: 4 * 1024 * 1024,
-                retention: Duration::from_secs(24 * 3600),
+                retention: Duration::from_hours(24),
                 verify_interval: None,
             },
             Duration::from_secs(30),
@@ -432,7 +432,7 @@ async fn deleted_and_purged_tenants_leave_the_lake() {
     assert!(host.fleet.delete(&globex).await.unwrap());
     // A tombstone row with no marker yet.
     host.tombstones
-        .record("tenant:initech", Duration::from_secs(3600), true, "test")
+        .record("tenant:initech", Duration::from_hours(1), true, "test")
         .await
         .unwrap();
 
@@ -463,7 +463,7 @@ async fn deleted_and_purged_tenants_leave_the_lake() {
 
 #[tokio::test]
 async fn a_tombstone_marker_excludes_a_retained_replica() {
-    let host = host(FleetMode::Tenant, Duration::from_secs(3600));
+    let host = host(FleetMode::Tenant, Duration::from_hours(1));
     three_tenants(&host).await;
     host.load().await;
     let globex = host.fleet.key_for("globex").unwrap();

@@ -188,7 +188,7 @@ impl ParquetLakeSink {
     fn writer(&mut self) -> Result<&Writer, LakeError> {
         if self.writer.is_none() {
             let dir = self.scratch_dir("autumn-parquet-export-")?;
-            let conn = pool::open(&reader_config(&self.config, dir.path()), &[])
+            let conn = pool::open(&scoped_config(&self.config, dir.path()), &[])
                 .map_err(|error| LakeError::Scratch(error.to_string()))?;
             self.writer = Some(Writer { conn, dir });
         }
@@ -292,23 +292,18 @@ impl ParquetLakeSink {
     }
 
     /// The directory that DuckDB reads, its owner, and the local path of each table file.
-    fn materialize(
-        &self,
-    ) -> Result<
-        (
-            PathBuf,
-            Option<tempfile::TempDir>,
-            BTreeMap<String, PathBuf>,
-        ),
-        LakeError,
-    > {
+    fn materialize(&self) -> Result<Local, LakeError> {
         let keys = self
             .current
             .values()
             .flat_map(|(_, manifest)| manifest.tables.iter().map(|table| table.key.clone()));
         if let Some(root) = &self.in_place {
             let paths = keys.map(|key| (key.clone(), root.join(&key))).collect();
-            return Ok((root.join(&self.prefix), None, paths));
+            return Ok(Local {
+                dir: root.join(&self.prefix),
+                owner: None,
+                paths,
+            });
         }
         let dir = self.scratch_dir("autumn-parquet-lake-")?;
         let mut paths = BTreeMap::new();
@@ -327,7 +322,11 @@ impl ParquetLakeSink {
                 .map_err(|error| LakeError::Destination(error.to_string()))?;
             paths.insert(key, target);
         }
-        Ok((dir.path().to_path_buf(), Some(dir), paths))
+        Ok(Local {
+            dir: dir.path().to_path_buf(),
+            owner: Some(dir),
+            paths,
+        })
     }
 }
 
@@ -394,9 +393,9 @@ impl LakeSink for ParquetLakeSink {
         // The export directory goes first.
         self.writer = None;
         self.collect_garbage()?;
-        let (dir, owner, paths) = self.materialize()?;
+        let Local { dir, owner, paths } = self.materialize()?;
         // Group the table files by the ASCII lower case name. The first spelling names the view.
-        let mut views: BTreeMap<String, (String, Vec<(String, &[ColumnFile])>)> = BTreeMap::new();
+        let mut views: BTreeMap<String, (String, ViewFiles<'_>)> = BTreeMap::new();
         for (_, manifest) in self.current.values() {
             for table in &manifest.tables {
                 let path = paths
@@ -423,7 +422,7 @@ impl LakeSink for ParquetLakeSink {
         });
         let keep = owner.map(|dir| Arc::new(dir) as Arc<dyn std::any::Any + Send + Sync>);
         let db = DuckDb::open_blocking(
-            reader_config(&self.config, &dir),
+            scoped_config(&self.config, &dir),
             &[setup],
             Arc::default(),
             keep,
@@ -433,9 +432,22 @@ impl LakeSink for ParquetLakeSink {
     }
 }
 
+/// The local files of a lake.
+struct Local {
+    /// The directory that DuckDB reads.
+    dir: PathBuf,
+    /// The scratch directory, when the sink made one.
+    owner: Option<tempfile::TempDir>,
+    /// The local path of each data key.
+    paths: BTreeMap<String, PathBuf>,
+}
+
+/// The local path and the columns of each file of one view.
+type ViewFiles<'a> = Vec<(String, &'a [ColumnFile])>;
+
 /// `config` with the settings that the sink owns.
 fn normalize(mut config: DuckDbConfig) -> DuckDbConfig {
-    config.path = IN_MEMORY.to_owned();
+    IN_MEMORY.clone_into(&mut config.path);
     config.access_mode = AccessMode::Automatic;
     config.allowed_directories = Vec::new();
     config.checkpoint_on_shutdown = false;
@@ -443,7 +455,7 @@ fn normalize(mut config: DuckDbConfig) -> DuckDbConfig {
 }
 
 /// `config` with `dir` as the only allowed directory.
-fn reader_config(config: &DuckDbConfig, dir: &Path) -> DuckDbConfig {
+fn scoped_config(config: &DuckDbConfig, dir: &Path) -> DuckDbConfig {
     let mut config = config.clone();
     config.allowed_directories = vec![dir.join("").display().to_string()];
     config
@@ -458,7 +470,10 @@ fn read_catalog(
         .list(&format!("{prefix}/manifests/"))
         .map_err(|error| LakeError::Destination(error.to_string()))?;
     let mut held: BTreeMap<String, Vec<(String, Manifest)>> = BTreeMap::new();
-    for key in keys.into_iter().filter(|key| key.ends_with(".json")) {
+    for key in keys
+        .into_iter()
+        .filter(|key| Path::new(key).extension().is_some_and(|ext| ext == "json"))
+    {
         let body = destination
             .get(&key)
             .map_err(|error| LakeError::Destination(error.to_string()))?;
@@ -526,9 +541,9 @@ impl diesel::QueryableByName<Sqlite> for Cells {
         let mut cells = Vec::with_capacity(count);
         for at in 0..count {
             let field = diesel::row::Row::get(row, at).ok_or("a row has fewer fields")?;
-            let cell = match field.value() {
-                None => Cell::Null,
-                Some(mut value) => match value.value_type() {
+            let cell = field
+                .value()
+                .map_or(Cell::Null, |mut value| match value.value_type() {
                     Some(SqliteType::Long | SqliteType::Integer | SqliteType::SmallInt) => {
                         Cell::Int(value.read_long())
                     }
@@ -536,8 +551,7 @@ impl diesel::QueryableByName<Sqlite> for Cells {
                     Some(SqliteType::Text) => Cell::Text(value.read_text().to_owned()),
                     Some(SqliteType::Binary) => Cell::Blob(value.read_blob().to_vec()),
                     None => Cell::Null,
-                },
-            };
+                });
             cells.push(cell);
         }
         Ok(Self(cells))
