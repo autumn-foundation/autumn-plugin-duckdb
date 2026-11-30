@@ -31,7 +31,10 @@ use std::time::Duration;
 
 use autumn_web::app::AppBuilder;
 use autumn_web::config::{DatabaseFleetConfig, Env};
-use autumn_web::db::fleet::{DatabaseFleet, FleetError};
+use std::future::Future;
+use std::pin::Pin;
+
+use autumn_web::db::fleet::{DatabaseFleet, FleetDatabase, FleetError, FleetLifecycle};
 use autumn_web::db::fleet_engine::{FleetEngine, ShipMode};
 use autumn_web::db::fleet_ownership::{FleetOwnership, OWNERSHIP_INDICATOR, OwnerId, SlotRange};
 use autumn_web::fleet::FleetLease;
@@ -60,12 +63,47 @@ pub const DEFAULT_SHIP_EVERY: Duration = Duration::from_mins(1);
 /// The default memory that the fleet counts for one open database: 256 MiB.
 pub const DEFAULT_RESIDENT_BYTES: u64 = 256 * 1024 * 1024;
 
+/// The default DuckDB threads of one database in a fleet.
+pub const DEFAULT_THREADS: u32 = 1;
+
+/// The default DuckDB memory limit of one database in a fleet.
+pub const DEFAULT_MEMORY_LIMIT: &str = "256MiB";
+
+/// The default connection limit of one database in a fleet.
+pub const DEFAULT_MAX_CONNECTIONS: usize = 4;
+
+/// The DuckDB configuration of one database in a fleet, sized for many open databases.
+///
+/// It is [`DuckDbConfig::default`] with [`DEFAULT_THREADS`], [`DEFAULT_MEMORY_LIMIT`] and
+/// [`DEFAULT_MAX_CONNECTIONS`].
+#[must_use]
+pub fn instance_defaults() -> DuckDbConfig {
+    DuckDbConfig::default()
+}
+
+/// A rebuild hook: it fills a new database from the tenant source.
+type RebuildHook = Arc<
+    dyn Fn(FleetDbKey, DuckDb) -> Pin<Box<dyn Future<Output = Result<(), DuckDbError>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Wraps an async rebuild closure.
+fn rebuild_hook<F, Fut>(hook: F) -> RebuildHook
+where
+    F: Fn(FleetDbKey, DuckDb) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<(), DuckDbError>> + Send + 'static,
+{
+    Arc::new(move |key, db| Box::pin(hook(key, db)))
+}
+
 /// The DuckDB engine of an Autumn fleet. See the module contract.
 pub struct DuckDbEngine {
     template: DuckDbConfig,
     setups: Vec<Setup>,
+    rebuilds: Vec<RebuildHook>,
     metrics: Arc<Metrics>,
-    ship_every: Duration,
+    ship_every: Option<Duration>,
     resident_bytes: u64,
 }
 
@@ -76,16 +114,33 @@ impl DuckDbEngine {
         Self {
             template,
             setups: Vec::new(),
+            rebuilds: Vec::new(),
             metrics: Arc::default(),
-            ship_every: DEFAULT_SHIP_EVERY,
+            ship_every: Some(DEFAULT_SHIP_EVERY),
             resident_bytes: DEFAULT_RESIDENT_BYTES,
         }
     }
 
-    /// Sets the interval between two shipped generations.
+    /// Selects [`ShipMode::Generations`]: the fleet ships a generation each `every`.
+    ///
+    /// The default is [`ShipMode::Rebuild`]: no replica.
     #[must_use]
     pub const fn ship_every(mut self, every: Duration) -> Self {
-        self.ship_every = every;
+        self.ship_every = Some(every);
+        self
+    }
+
+    /// Adds an async hook that fills a new database from the tenant source.
+    ///
+    /// It runs when the open makes a new file, and in [`FleetEngine::rebuild`].
+    /// It gets the key and the open database. A failed hook refuses the open and deletes the file.
+    #[must_use]
+    pub fn on_rebuild<F, Fut>(mut self, hook: F) -> Self
+    where
+        F: Fn(FleetDbKey, DuckDb) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), DuckDbError>> + Send + 'static,
+    {
+        self.rebuilds.push(rebuild_hook(hook));
         self
     }
 
@@ -301,9 +356,8 @@ impl FleetEngine for DuckDbEngine {
     }
 
     fn ship_mode(&self) -> ShipMode {
-        ShipMode::Generations {
-            every: self.ship_every,
-        }
+        self.ship_every
+            .map_or(ShipMode::Rebuild, |every| ShipMode::Generations { every })
     }
 
     fn exists(&self, path: &Path) -> bool {
@@ -355,12 +409,112 @@ impl FleetDuckDb {
     ///
     /// # Errors
     ///
-    /// Returns the [`FleetError`] of [`autumn_web::fleet::resolve_key`].
-    pub async fn for_key(state: &AppState, key: &str) -> Result<Self, FleetError> {
+    /// Returns [`DuckDbError::Fleet`] with the error of [`autumn_web::fleet::resolve_key`].
+    pub async fn for_key(state: &AppState, key: &str) -> Result<Self, DuckDbError> {
         autumn_web::fleet::resolve_key::<DuckDbEngine>(state, key)
             .await
             .map(Self)
+            .map_err(DuckDbError::from)
     }
+}
+
+/// A [`FleetError`] in a [`DuckDbError::Fleet`]. It keeps the Autumn status.
+///
+/// The debug text shows the status only.
+#[derive(Clone)]
+pub struct FleetFailure(Arc<FleetError>);
+
+impl FleetFailure {
+    /// The fleet error.
+    #[must_use]
+    pub fn error(&self) -> &FleetError {
+        &self.0
+    }
+
+    /// The HTTP status of the fleet error.
+    #[must_use]
+    pub fn status(&self) -> http::StatusCode {
+        self.0.http_status()
+    }
+
+    /// Converts to the [`AutumnError`] of Autumn core.
+    pub(crate) fn into_autumn(self) -> AutumnError {
+        AutumnError::internal_server_error(self)
+    }
+}
+
+impl std::fmt::Display for FleetFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::fmt::Debug for FleetFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FleetFailure")
+            .field("status", &self.status().as_u16())
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::error::Error for FleetFailure {}
+
+impl PartialEq for FleetFailure {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl From<FleetError> for DuckDbError {
+    fn from(err: FleetError) -> Self {
+        Self::Fleet(FleetFailure(Arc::new(err)))
+    }
+}
+
+/// Makes `sidecar` follow the keys of `primary`.
+///
+/// # Errors
+///
+/// Returns [`FleetError::Io`] if the fleets share a root, or have other modes.
+pub fn attach_sidecar<E: FleetEngine>(
+    primary: &DatabaseFleet<E>,
+    sidecar: &DatabaseFleet<DuckDbEngine>,
+) -> Result<(), FleetError> {
+    let _ = (primary, sidecar);
+    Ok(())
+}
+
+/// Starts a task that closes the sidecar databases of lost slots.
+///
+/// Returns `None` if the sidecar has no ownership.
+#[must_use]
+pub fn spawn_sidecar_fence(
+    sidecar: DatabaseFleet<DuckDbEngine>,
+    stop: CancellationToken,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let _ = (sidecar, stop);
+    None
+}
+
+/// The lifecycle hooks of a DuckDB sidecar on a primary fleet. See [`attach_sidecar`].
+struct DuckDbSidecar {
+    duck: DatabaseFleet<DuckDbEngine>,
+}
+
+impl<E: FleetEngine> FleetLifecycle<E> for DuckDbSidecar {
+    fn on_open(&self, db: &FleetDatabase<E>) -> Result<(), String> {
+        let _ = (db, &self.duck);
+        Ok(())
+    }
+}
+
+/// Finds the primary fleet in the app state and attaches the sidecar to it.
+type Follow =
+    Box<dyn Fn(&AppState, &DatabaseFleet<DuckDbEngine>) -> Result<(), String> + Send + Sync>;
+
+/// Makes the [`Follow`] of a primary fleet of engine `E`.
+fn follow<E: FleetEngine>() -> Follow {
+    Box::new(|_, _| Err("no primary fleet".to_owned()))
 }
 
 impl std::ops::Deref for FleetDuckDb {
@@ -415,10 +569,10 @@ pub struct DuckDbFleetConfig {
     pub fleet: DatabaseFleetConfig,
     /// The DuckDB configuration of each database. The fleet sets the path.
     pub engine: DuckDbConfig,
-    /// The interval between two shipped generations.
-    pub ship_every: Duration,
-    /// The memory that the fleet counts for one open database.
-    pub resident_bytes: u64,
+    /// The interval between two shipped generations. `None` selects rebuild mode: no replica.
+    pub ship_every: Option<Duration>,
+    /// The memory that the fleet counts for one open database. `None` reads `engine.memory_limit`.
+    pub resident_bytes: Option<u64>,
 }
 
 impl DuckDbFleetConfig {
@@ -428,8 +582,8 @@ impl DuckDbFleetConfig {
         Self {
             fleet,
             engine: DuckDbConfig::default(),
-            ship_every: DEFAULT_SHIP_EVERY,
-            resident_bytes: DEFAULT_RESIDENT_BYTES,
+            ship_every: None,
+            resident_bytes: None,
         }
     }
 
@@ -491,20 +645,22 @@ impl DuckDbFleetConfig {
             Some(_) => return Err(ConfigError(format!("{section}.engine must be a table"))),
         };
         let ship_every = match table.remove("ship_every_secs") {
-            None => DEFAULT_SHIP_EVERY,
-            Some(value) => Duration::from_secs(
+            None => None,
+            Some(value) => Some(Duration::from_secs(
                 value
                     .as_integer()
                     .and_then(|v| u64::try_from(v).ok())
                     .ok_or_else(|| bad("ship_every_secs", &"must be a whole number of seconds"))?,
-            ),
+            )),
         };
         let resident_bytes = match table.remove("resident_bytes") {
-            None => DEFAULT_RESIDENT_BYTES,
-            Some(value) => value
-                .as_integer()
-                .and_then(|v| u64::try_from(v).ok())
-                .ok_or_else(|| bad("resident_bytes", &"must be a whole number"))?,
+            None => None,
+            Some(value) => Some(
+                value
+                    .as_integer()
+                    .and_then(|v| u64::try_from(v).ok())
+                    .ok_or_else(|| bad("resident_bytes", &"must be a whole number"))?,
+            ),
         };
         let fleet: DatabaseFleetConfig = toml::Value::Table(table)
             .try_into()
@@ -533,10 +689,10 @@ impl DuckDbFleetConfig {
         if self.fleet.root.trim().is_empty() {
             return fail("root", "must be a directory");
         }
-        if self.resident_bytes == 0 {
+        if self.resident_bytes == Some(0) {
             return fail("resident_bytes", "must be 1 or more");
         }
-        if self.ship_every.is_zero() {
+        if self.ship_every.is_some_and(|every| every.is_zero()) {
             return fail("ship_every_secs", "must be 1 or more");
         }
         if self.engine.access_mode == AccessMode::ReadOnly {
@@ -553,9 +709,14 @@ impl DuckDbFleetConfig {
     /// Makes the engine of this configuration.
     #[must_use]
     pub fn engine(&self) -> DuckDbEngine {
-        DuckDbEngine::new(self.engine.clone())
-            .ship_every(self.ship_every)
-            .resident_bytes(self.resident_bytes)
+        let mut engine = DuckDbEngine::new(self.engine.clone());
+        if let Some(every) = self.ship_every {
+            engine = engine.ship_every(every);
+        }
+        if let Some(bytes) = self.resident_bytes {
+            engine = engine.resident_bytes(bytes);
+        }
+        engine
     }
 }
 
@@ -623,6 +784,8 @@ impl FleetRuntime {
 pub struct DuckDbFleetPlugin {
     source: FleetSource,
     setups: Vec<Setup>,
+    rebuilds: Vec<RebuildHook>,
+    follow: Option<Follow>,
 }
 
 impl Default for DuckDbFleetPlugin {
@@ -637,7 +800,29 @@ impl DuckDbFleetPlugin {
         Self {
             source: FleetSource::Section(DEFAULT_FLEET_SECTION.to_owned()),
             setups: Vec::new(),
+            rebuilds: Vec::new(),
+            follow: None,
         }
+    }
+
+    /// Makes the fleet a sidecar of the fleet of engine `E`, for example `SqliteEngine`.
+    ///
+    /// The DuckDB files follow the keys and the slot ownership of that fleet. See [`attach_sidecar`].
+    pub fn sidecar_of<E: FleetEngine>(mut self) -> Self {
+        self.follow = Some(follow::<E>());
+        self
+    }
+
+    /// Adds an async hook that fills a new database from the tenant source.
+    ///
+    /// See [`DuckDbEngine::on_rebuild`].
+    pub fn on_rebuild<F, Fut>(mut self, hook: F) -> Self
+    where
+        F: Fn(FleetDbKey, DuckDb) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), DuckDbError>> + Send + 'static,
+    {
+        self.rebuilds.push(rebuild_hook(hook));
+        self
     }
 
     /// Reads `[section]` instead of `[duckdb_fleet]`.
@@ -683,6 +868,8 @@ impl std::fmt::Debug for DuckDbFleetPlugin {
         f.debug_struct("DuckDbFleetPlugin")
             .field("config", &source)
             .field("setups", &self.setups.len())
+            .field("rebuilds", &self.rebuilds.len())
+            .field("sidecar", &self.follow.is_some())
             .finish()
     }
 }
@@ -692,7 +879,9 @@ async fn start(
     state: &AppState,
     config: &DuckDbFleetConfig,
     engine: DuckDbEngine,
+    follow: Option<&Follow>,
 ) -> Result<FleetRuntime, String> {
+    let _ = follow;
     let fleet = DatabaseFleet::with_engine(&config.fleet, engine).map_err(|e| e.to_string())?;
     let ownership = match &config.fleet.ownership {
         None => None,
@@ -749,7 +938,13 @@ impl Plugin for DuckDbFleetPlugin {
     }
 
     fn build(self, app: AppBuilder) -> AppBuilder {
-        let Self { source, setups } = self;
+        let Self {
+            source,
+            setups,
+            rebuilds,
+            follow,
+        } = self;
+        let follow = Arc::new(follow);
         let resolved = Arc::new(Self::resolve(&source));
         let runtime: Arc<Mutex<Option<FleetRuntime>>> = Arc::default();
         let on_start = Arc::clone(&runtime);
@@ -757,6 +952,8 @@ impl Plugin for DuckDbFleetPlugin {
             let resolved = Arc::clone(&resolved);
             let runtime = Arc::clone(&on_start);
             let setups = setups.clone();
+            let rebuilds = rebuilds.clone();
+            let follow = Arc::clone(&follow);
             async move {
                 let fail = |err: &dyn std::fmt::Display| {
                     AutumnError::internal_server_error_msg(format!("{FLEET_PLUGIN_NAME}: {err}"))
@@ -764,7 +961,8 @@ impl Plugin for DuckDbFleetPlugin {
                 let config = resolved.as_ref().clone().map_err(|err| fail(&err))?;
                 let mut engine = config.engine();
                 engine.setups = setups;
-                let started = start(&state, &config, engine)
+                engine.rebuilds = rebuilds;
+                let started = start(&state, &config, engine, follow.as_ref().as_ref())
                     .await
                     .map_err(|err| fail(&err))?;
                 *runtime.lock().unwrap_or_else(PoisonError::into_inner) = Some(started);

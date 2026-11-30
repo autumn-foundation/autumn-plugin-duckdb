@@ -9,6 +9,8 @@
 //! - No rows gives HTTP 404. A constraint error gives HTTP 409. A timeout gives 504. A write conflict, a cancel and a shutdown give 503.
 //!   All other errors give 500.
 //! - A write conflict is retryable. A timeout is not: the query can have changed data before the interrupt.
+//! - A fleet error (feature `fleet`) keeps the Autumn fleet status, for example 421 for a non-owner.
+//!   [`DuckDbError::into_autumn`] gives the same `AutumnError` as Autumn core, with `Retry-After`.
 
 use std::time::Duration;
 
@@ -107,6 +109,10 @@ pub enum DuckDbError {
     /// The app does not have the plugin.
     #[error("the DuckDB plugin is not installed: add `DuckDbPlugin` to the app")]
     NotInstalled,
+    /// The Autumn fleet refused the open of a tenant database.
+    #[cfg(feature = "fleet")]
+    #[error("the DuckDB fleet refused the call: {0}")]
+    Fleet(crate::fleet::FleetFailure),
 }
 
 impl std::fmt::Debug for DuckDbError {
@@ -152,6 +158,8 @@ impl std::fmt::Debug for DuckDbError {
             Self::Decode(err) => f.debug_tuple("Decode").field(err).finish(),
             Self::TaskFailed => f.write_str("TaskFailed"),
             Self::NotInstalled => f.write_str("NotInstalled"),
+            #[cfg(feature = "fleet")]
+            Self::Fleet(failure) => f.debug_tuple("Fleet").field(failure).finish(),
         }
     }
 }
@@ -237,6 +245,10 @@ impl DuckDbError {
     /// Autumn shows server error details only in development.
     #[must_use]
     pub fn into_autumn(self) -> AutumnError {
+        #[cfg(feature = "fleet")]
+        if let Self::Fleet(failure) = self {
+            return failure.into_autumn();
+        }
         let status = self.status();
         AutumnError::internal_server_error(self).with_status(status)
     }

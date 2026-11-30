@@ -54,6 +54,8 @@ mod error;
 #[cfg(feature = "fleet")]
 pub mod fleet;
 mod health;
+#[cfg(feature = "fleet")]
+mod memory;
 mod metrics;
 mod param;
 mod plugin;
