@@ -183,7 +183,7 @@ The error text and the debug text show the DuckDB error class only, for example 
 
 ## Fleets
 
-The `fleet` feature gives each tenant (or each slot) its own DuckDB file. Autumn core runs the fleet: keys, paths, opens, idle closes, the memory budget, slot ownership and fencing. The plugin gives the DuckDB engine and the `FleetDuckDb` extractor. The fleet needs an Autumn database backend: turn on the `postgres` or the `sqlite` feature of `autumn-web`. A sidecar of the SQLite fleet needs the `sqlite` feature.
+The `fleet` feature gives each tenant (or each slot) its own DuckDB file. Autumn core runs the fleet: keys, paths, opens, idle closes, the memory budget, slot ownership and fencing. The plugin gives the DuckDB engine and the `FleetDuckDb` extractor. The fleet needs an Autumn database backend: turn on the `postgres` or the `sqlite` feature of `autumn-web`. The `fleet` feature turns on the `sqlite` feature, because core replication needs it.
 
 ```toml
 [dependencies]
@@ -272,11 +272,33 @@ max_connections = 4                  # the fleet default
 
 `AUTUMN_DUCKDB_FLEET__ROOT` and `AUTUMN_DUCKDB_FLEET__OWNERSHIP__OWNER` set `root` and `ownership.owner`.
 
+### Replication
+
+`ship_mode = "generations"` ships each file to a replica. The plugin installs the replication at startup, before the first open. Set the replica in `[duckdb_fleet.replica]`. It has the keys of `[replication]`. With no table, an enabled `[replication]` section is the replica.
+
+```toml
+[duckdb_fleet]
+mode = "tenant"
+root = "data/analytics"
+ship_mode = "generations"
+ship_every_secs = 30
+
+[duckdb_fleet.replica]
+path = "/mnt/replicas"               # or a [duckdb_fleet.replica.s3] table
+```
+
+- A fleet with ownership restores a missing file from the replica. A takeover on an empty volume reads each file at its newest generation.
+- Without a replica, a takeover opens empty files. With ownership and `ship_mode = "generations"`, the plugin logs one warning at startup.
+- The health check has the `replication:fleet` indicator.
+- The replica keys are under `<prefix>/<profile>/duckdb/`. A SQLite fleet can share the destination.
+- A sidecar does not install replication. Its primary does.
+- Shutdown ships the last generation of each open file, then stops the loop.
+
 ### Behavior
 
 - The extractor opens the file of the request tenant. It gives `400` with no tenant and `421` when another host owns the slot. `FleetDuckDb::for_key(&state, tenant)` opens a file in a job. Its error is `DuckDbError::Fleet`, with the same status.
 - Each file has the table `autumn_fleet.identity`. It holds the tenant key and the ownership epoch. A file of another key, or of a newer epoch, does not open.
-- Rebuild mode is the default. The file holds derived data: the rebuild hooks make it again from the tenant source. A restore runs the hooks on a new file. `ship_mode = "generations"` ships the file to the Autumn replica.
+- Rebuild mode is the default. The file holds derived data: the rebuild hooks make it again from the tenant source. A restore runs the hooks on a new file. `ship_mode = "generations"` ships the file to the replica. See Replication.
 - The engine builds a new file in a staging file. It puts the file at its path only after the hooks succeed. A failed build keeps the old file.
 - Each file counts its `memory_limit` against `max_resident_bytes`. Above the budget, the fleet closes the oldest idle file.
 - A snapshot waits for the calls of the file, runs `CHECKPOINT` and copies the file.

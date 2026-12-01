@@ -19,8 +19,8 @@ bundled = ["duckdb/bundled"]
 parquet = ["duckdb/parquet"]
 # Builds the JSON extension into DuckDB.
 json = ["duckdb/json"]
-# A fleet of DuckDB files: one file for each tenant or slot.
-fleet = ["autumn-web/db"]
+# A fleet of DuckDB files: one file for each tenant or slot. Core replication needs `sqlite`.
+fleet = ["autumn-web/db", "autumn-web/sqlite"]
 # A Parquet fleet lake on the Autumn `LakeSink` seam. It needs the SQLite backend of Autumn.
 lake = ["fleet", "parquet", "autumn-web/sqlite", "dep:tempfile"]
 

@@ -456,3 +456,51 @@ One agent checked the fixes. It confirmed them and found smaller gaps. Each fix 
 - A column that mixes integers and reals is `DOUBLE`. A whole number reads as a real, and an integer above 2^53 loses precision.
 - A mixed column is text. Core keeps the storage class of each value.
 - `-0.0` keeps its sign. Core gives `0.0`.
+
+## 10. Fleet replication (issue 10)
+
+The fleet plugin never installed replication. `ship_every_secs` did nothing. A takeover opened empty files.
+
+### Brainstorming
+
+1. Install replication in the plugin from `[duckdb_fleet.replica]`.
+2. Read `[replication]` when no replica table exists.
+3. Wait for a core installer (autumn#3768) and do nothing now.
+4. Add a `DuckDbFleetPlugin::replication(...)` builder.
+5. Fail the boot when ownership has no replica.
+6. Log one warning when ownership has no replica.
+7. Force `restore_missing` when replication is on.
+8. Register the `replication:fleet` indicator.
+9. Stop the loop and flush at shutdown.
+10. Put the decision in a pure function.
+
+### Reverse brainstorming
+
+| How to make it fail | Countermeasure |
+|---------------------|----------------|
+| Install after the first open. | Install before ownership and before any open. |
+| Install twice. | A sidecar never installs. A second install is an error. |
+| Ship a rebuild-mode fleet and lose the point of the mode. | A replica with `ship_mode = "rebuild"` is a config error. A global `[replication]` is skipped with a log line. |
+| Restore a file on two hosts. | `restore_missing` is on only with ownership, or when the config sets it. |
+| Log a secret from the replica config. | Log the destination text of core. Never log the config. |
+| Warn on each open. | Warn once, at boot. |
+| Leak the loop thread. | Stop and join the loop at shutdown. |
+
+### Six thinking hats
+
+- White: core 0.11 has `install_replication` and `FleetReplication`. `replication::build` needs a SQLite URL. `clock_arc` is private.
+- Red: the user lost 97,534 rows in silence. Silence is the bug.
+- Black: core changes the API soon. Keep the glue in one function.
+- Yellow: no new public API except one config field.
+- Green: the plan is one pure `plan` function and one `install` function.
+- Blue: red tests, green code, refactor, review.
+
+### Decisions
+
+- `DuckDbFleetConfig::replica` holds the `[duckdb_fleet.replica]` table. It has the keys of `[replication]`. `enabled` is true when not set.
+- With no replica table, an enabled `[replication]` is the replica.
+- `fleet` turns on the `sqlite` feature of `autumn-web`: core replication needs it.
+- `restore_missing` is on with ownership, or when the fleet key is on.
+- Tombstones need the control pool. Without it, the plugin logs a warning.
+- Ownership, generations mode and no replica: one warning at boot.
+- A sidecar never installs replication. Its primary does.
