@@ -261,7 +261,7 @@ path = "{bucket}/{tenant}.duckdb"    # the default; "{bucket}/slot-{slot}.duckdb
 max_resident_bytes = 4294967296      # the memory budget of all open files
 ship_mode = "rebuild"                # "rebuild" (no replica) or "generations"
 # ship_every_secs = 60               # the interval of "generations": 1 to 86400
-# resident_bytes = 268435456         # the default is engine.memory_limit in bytes
+# resident_bytes = 268435456         # the most that one file counts; default: engine.memory_limit
 rebuild_timeout_secs = 300           # the time limit of the rebuild hooks of one build: 1 to 86400
 
 [duckdb_fleet.engine]                # a key that is not set gets the fleet default
@@ -306,7 +306,7 @@ path = "/mnt/replicas"               # or a [duckdb_fleet.replica.s3] table
 - Each file has the table `autumn_fleet.identity`. It holds the tenant key and the ownership epoch. A file of another key, or of a newer epoch, does not open.
 - Rebuild mode is the default. The file holds derived data: the rebuild hooks make it again from the tenant source. A restore runs the hooks on a new file. `ship_mode = "generations"` ships the file to the replica. See Replication.
 - The engine builds a new file in a staging file. It puts the file at its path only after the hooks succeed. A failed build keeps the old file.
-- Each file counts its `memory_limit` against `max_resident_bytes`. Above the budget, the fleet closes the oldest idle file.
+- Each file counts the memory that DuckDB holds (`duckdb_memory()`), at most `resident_bytes`. Above `max_resident_bytes`, the fleet closes the oldest idle file. The count leaves out the idle process. The RSS is higher. Set the budget with margin.
 - A snapshot waits for the calls of the file, runs `CHECKPOINT` and copies the file.
 - The plugin closes idle files, and all files at shutdown, in each role.
 - All other rules stay. Each call runs on a blocking thread and has a deadline with an interrupt. Each call gets a new connection. External access stays off. The plugin locks the configuration.

@@ -29,8 +29,14 @@
 //! - A sidecar never installs replication. Its primary does.
 //! - The ship mode is [`ShipMode::Rebuild`]: the file holds derived data. `ship_every` selects
 //!   [`ShipMode::Generations`].
-//! - `resident_bytes` is the `memory_limit` in bytes. [`DuckDbEngine::resident_bytes`] overrides it.
+//! - `resident_bytes` counts the memory that DuckDB holds for the file, from `duckdb_memory()`.
+//!   The handle reads it at the open, after each call and after `exclusive`.
+//!   The figure is a snapshot after a call, not a peak. The fleet reads a cached value.
+//!   Before the first read, or if no read worked, the count is the ceiling.
+//!   The ceiling is the `memory_limit` in bytes. [`DuckDbEngine::resident_bytes`] overrides it.
 //!   With no size in `memory_limit`, it is [`DEFAULT_RESIDENT_BYTES`].
+//!   The figure leaves out the idle process, the thread stacks and the allocator. The RSS is higher.
+//!   An idle file can count near zero. `max_open` still limits the files.
 //! - A fleet error has the DuckDB error class only, never the DuckDB message.
 //!
 //! [`DuckDbFleetPlugin`] reads `[duckdb_fleet]`, makes the fleet and puts it in the app state.
@@ -198,10 +204,11 @@ impl DuckDbEngine {
         self
     }
 
-    /// Sets the memory that the fleet counts for one open database.
+    /// Sets the most memory that the fleet counts for one open database.
     ///
+    /// The fleet counts the memory that DuckDB holds, but never more than this ceiling.
     /// The default is the `memory_limit` of the template in bytes, else [`DEFAULT_RESIDENT_BYTES`].
-    /// The fleet budget closes idle databases with it.
+    /// The fleet budget closes idle databases with the count.
     #[must_use]
     pub const fn resident_bytes(mut self, bytes: u64) -> Self {
         self.resident_bytes = bytes;
@@ -603,8 +610,8 @@ impl FleetEngine for DuckDbEngine {
         remove_files(path)
     }
 
-    fn resident_bytes(&self, _handle: &DuckDb) -> u64 {
-        self.resident_bytes
+    fn resident_bytes(&self, handle: &DuckDb) -> u64 {
+        crate::memory::counted(handle.memory_used(), self.resident_bytes)
     }
 
     fn ship_mode(&self) -> ShipMode {
@@ -972,7 +979,7 @@ fn follow<E: FleetEngine>() -> Follow {
 ///
 /// - `ship_mode`: `"rebuild"` (the default, no replica) or `"generations"`.
 /// - `ship_every_secs`: the interval of `"generations"`. The default is 60.
-/// - `resident_bytes`: the memory that one open database counts. The default is `engine.memory_limit` in bytes.
+/// - `resident_bytes`: the most memory that one open database counts. The default is `engine.memory_limit` in bytes.
 /// - `rebuild_timeout_secs`: the time limit of all rebuild hooks of one build. The default is 300.
 /// - `replica`: a table with the `[replication]` keys. `enabled` is `true` when not set. It needs `ship_mode = "generations"`.
 ///   With no table, an enabled `[replication]` section is the replica.
@@ -989,7 +996,7 @@ pub struct DuckDbFleetConfig {
     pub engine: DuckDbConfig,
     /// The interval between two shipped generations. `None` selects rebuild mode: no replica.
     pub ship_every: Option<Duration>,
-    /// The memory that the fleet counts for one open database. `None` reads `engine.memory_limit`.
+    /// The most memory that the fleet counts for one open database. `None` reads `engine.memory_limit`.
     pub resident_bytes: Option<u64>,
     /// The time limit of all rebuild hooks of one build.
     pub rebuild_timeout: Duration,

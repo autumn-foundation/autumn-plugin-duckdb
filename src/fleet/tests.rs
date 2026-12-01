@@ -736,7 +736,7 @@ fn the_default_ship_mode_is_rebuild() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_resident_bytes_follow_the_memory_limit() {
+async fn the_resident_bytes_are_the_measured_figure() {
     let scratch = tempfile::tempdir().unwrap();
     let template = DuckDbConfig {
         memory_limit: Some("64MiB".to_owned()),
@@ -748,17 +748,48 @@ async fn the_resident_bytes_follow_the_memory_limit() {
     )
     .unwrap();
     let db = fleet.open(&key(&fleet, "acme")).await.unwrap();
-    assert_eq!(fleet.engine().resident_bytes(db.handle()), 64 * MIB);
-    assert_eq!(fleet.resident_bytes(), 64 * MIB);
-    let pinned = DuckDbEngine::new(template).resident_bytes(5);
-    assert_eq!(FleetEngine::resident_bytes(&pinned, db.handle()), 5);
-    let unknown = DuckDbEngine::new(DuckDbConfig::default());
-    assert_eq!(
-        FleetEngine::resident_bytes(&unknown, db.handle()),
-        DEFAULT_RESIDENT_BYTES
-    );
+    let idle = fleet.engine().resident_bytes(db.handle());
+    assert!(idle < 16 * MIB, "an idle file counted {idle}");
+    assert_eq!(fleet.resident_bytes(), idle);
+    db.handle()
+        .query("CREATE TABLE big AS SELECT random() AS x FROM range(2000000)")
+        .execute()
+        .await
+        .unwrap();
+    let loaded = fleet.engine().resident_bytes(db.handle());
+    assert!(loaded >= idle + 4 * MIB, "{loaded}");
     drop(db);
     fleet.close_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_resident_bytes_key_is_a_ceiling() {
+    let scratch = tempfile::tempdir().unwrap();
+    let template = DuckDbConfig {
+        memory_limit: Some("64MiB".to_owned()),
+        ..DuckDbConfig::default()
+    };
+    let fleet = DatabaseFleet::with_engine(
+        &fleet_config(&scratch.path().join("f")),
+        DuckDbEngine::new(template.clone()).resident_bytes(5),
+    )
+    .unwrap();
+    let db = fleet.open(&key(&fleet, "acme")).await.unwrap();
+    assert_eq!(fleet.engine().resident_bytes(db.handle()), 5);
+    drop(db);
+    fleet.close_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_ceiling_counts_when_the_figure_is_unknown() {
+    let db = DuckDb::open(DuckDbConfig::default()).await.unwrap();
+    let engine = DuckDbEngine::new(DuckDbConfig::default());
+    db.forget_memory();
+    assert_eq!(
+        FleetEngine::resident_bytes(&engine, &db),
+        DEFAULT_RESIDENT_BYTES
+    );
+    db.close_now();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -766,18 +797,39 @@ async fn the_budget_closes_the_oldest_idle_database() {
     let scratch = tempfile::tempdir().unwrap();
     let mut config = DuckDbFleetConfig::new(fleet_config(&scratch.path().join("fleet")));
     config.engine.memory_limit = Some("64MiB".to_owned());
-    config.fleet.max_resident_bytes = 64 * MIB + 1;
+    config.fleet.max_resident_bytes = 4 * MIB;
     let state = AppState::for_test();
     let runtime = start(&state, &config, config.engine(), None).await.unwrap();
     let old = FleetDuckDb::for_key(&state, "old").await.unwrap();
-    old.query("SELECT 1").execute().await.unwrap();
-    assert_eq!(runtime.fleet.resident_bytes(), 64 * MIB);
+    old.query("CREATE TABLE big AS SELECT random() AS x FROM range(2000000)")
+        .execute()
+        .await
+        .unwrap();
+    assert!(runtime.fleet.resident_bytes() >= 4 * MIB);
     drop(old);
     let new = FleetDuckDb::for_key(&state, "new").await.unwrap();
     let fleet = runtime.fleet.clone();
     let only_new = fleet.key_for("new").unwrap();
     assert!(eventually(|| fleet.open_keys() == [only_new.clone()]).await);
     drop(new);
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_files_count_less_than_a_quarter_of_their_limits() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut config = DuckDbFleetConfig::new(fleet_config(&scratch.path().join("fleet")));
+    config.engine.memory_limit = Some("64MiB".to_owned());
+    let state = AppState::for_test();
+    let runtime = start(&state, &config, config.engine(), None).await.unwrap();
+    let mut held = Vec::new();
+    for tenant in ["a", "b", "c"] {
+        let db = FleetDuckDb::for_key(&state, tenant).await.unwrap();
+        db.query("SELECT 1").execute().await.unwrap();
+        held.push(db);
+    }
+    assert!(runtime.fleet.resident_bytes() < 3 * 64 * MIB / 4);
+    drop(held);
     runtime.shutdown().await;
 }
 
@@ -1290,7 +1342,18 @@ async fn a_restore_of_the_primary_rebuilds_the_sidecar() {
     pair.source.put("acme", &["new"]);
     assert!(pair.primary.restore_latest(&primary_key).await.is_err());
     assert!(eventually(|| !path.exists()).await);
-    let lease = FleetDuckDb::for_key(&pair.state, "acme").await.unwrap();
+    // The delete task can still hold the key (410) after the file is gone. Wait for it to end.
+    let mut lease = FleetDuckDb::for_key(&pair.state, "acme").await;
+    for _ in 0..1000 {
+        match &lease {
+            Err(DuckDbError::Fleet(failure)) if failure.status() == http::StatusCode::GONE => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                lease = FleetDuckDb::for_key(&pair.state, "acme").await;
+            }
+            _ => break,
+        }
+    }
+    let lease = lease.unwrap();
     assert_eq!(values(&lease).await, ["new"]);
     drop(lease);
     pair.duck.close_all().await;

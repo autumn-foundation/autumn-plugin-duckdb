@@ -61,6 +61,38 @@ struct Inner {
     shutdown_done: OnceCell<()>,
     open: Mutex<HashMap<u64, Arc<Ticket>>>,
     next_id: AtomicU64,
+    /// The last DuckDB memory figure in bytes, or [`NO_FIGURE`].
+    #[cfg(feature = "fleet")]
+    memory: AtomicU64,
+}
+
+/// The value of `Inner::memory` before the first read.
+#[cfg(feature = "fleet")]
+const NO_FIGURE: u64 = u64::MAX;
+
+/// Reads the memory that DuckDB holds, in bytes. It never fails: `None` keeps the old figure.
+#[cfg(feature = "fleet")]
+fn read_memory(conn: &Connection) -> Option<u64> {
+    let bytes: i64 = conn
+        .query_row(
+            "SELECT coalesce(sum(memory_usage_bytes), 0)::BIGINT FROM duckdb_memory()",
+            [],
+            |row| row.get(0),
+        )
+        .ok()?;
+    u64::try_from(bytes)
+        .ok()
+        .filter(|&bytes| bytes != NO_FIGURE)
+}
+
+#[cfg(feature = "fleet")]
+impl Inner {
+    /// Stores a new figure. A failed read keeps the old one.
+    fn sample(&self, conn: &Connection) {
+        if let Some(bytes) = read_memory(conn) {
+            self.memory.store(bytes, Ordering::Release);
+        }
+    }
 }
 
 /// Why the plugin cancelled a call.
@@ -250,6 +282,8 @@ impl DuckDb {
     ) -> Result<Self, DuckDbError> {
         config.validate()?;
         let root = pool::open(&config, setups)?;
+        #[cfg(feature = "fleet")]
+        let memory = AtomicU64::new(read_memory(&root).unwrap_or(NO_FIGURE));
         Ok(Self {
             inner: Arc::new(Inner {
                 pool: Pool::new(root, config.max_connections, keep),
@@ -259,6 +293,8 @@ impl DuckDb {
                 shutdown_done: OnceCell::new(),
                 open: Mutex::new(HashMap::new()),
                 next_id: AtomicU64::new(0),
+                #[cfg(feature = "fleet")]
+                memory,
             }),
         })
     }
@@ -413,14 +449,34 @@ impl DuckDb {
         let all = tokio::time::timeout(timeout, self.inner.pool.acquire_all())
             .await
             .map_err(|_| DuckDbError::Timeout { timeout })??;
-        let pool = Arc::clone(&self.inner.pool);
+        let inner = Arc::clone(&self.inner);
         tokio::task::spawn_blocking(move || {
-            let result = pool.with_root(|root| Ok(work(root))).and_then(|r| r);
+            let result = inner
+                .pool
+                .with_root(|root| {
+                    let result = work(root);
+                    inner.sample(root);
+                    Ok(result)
+                })
+                .and_then(|r| r);
             drop(all);
             result
         })
         .await
         .map_err(|_| DuckDbError::TaskFailed)?
+    }
+
+    /// The memory that DuckDB held after the last call, in bytes. `None` before the first read.
+    ///
+    /// It reads an atomic. It never blocks and never calls DuckDB.
+    #[cfg(feature = "fleet")]
+    pub(crate) fn memory_used(&self) -> Option<u64> {
+        Some(self.inner.memory.load(Ordering::Acquire)).filter(|&bytes| bytes != NO_FIGURE)
+    }
+
+    #[cfg(all(test, feature = "fleet"))]
+    pub(crate) fn forget_memory(&self) {
+        self.inner.memory.store(NO_FIGURE, Ordering::Release);
     }
 
     fn needs_checkpoint(&self) -> bool {
@@ -461,6 +517,8 @@ impl DuckDb {
         let permit = tokio::time::timeout_at(deadline, inner.pool.acquire())
             .await
             .map_err(|_| DuckDbError::Timeout { timeout })??;
+        #[cfg(feature = "fleet")]
+        let measured = Arc::clone(&self.inner);
         let ticket = Arc::new(Ticket::default());
         guard.track(Arc::clone(&ticket));
         // A shutdown can start after the first check and before `track`.
@@ -483,6 +541,13 @@ impl DuckDb {
             let reason = finish.0.finish();
             drop(finish);
             drop(lease);
+            // The call has ended and the permit is free. No interrupt reaches this read.
+            // A failed read keeps the old figure and never changes the result.
+            #[cfg(feature = "fleet")]
+            let _ = measured.pool.with_root(|root| {
+                measured.sample(root);
+                Ok(())
+            });
             (result, reason)
         });
         match tokio::time::timeout_at(deadline, task).await {

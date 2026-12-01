@@ -33,6 +33,12 @@
 
 ### Changed
 
+- **Breaking:** A fleet file counts the memory that DuckDB holds, not its
+  `memory_limit`. The engine reads `duckdb_memory()` at the open and after
+  each call. The count is the smaller of that figure and `resident_bytes`.
+  Before the first read, it is `resident_bytes`. `resident_bytes` is now a
+  ceiling, so a small value caps each file. The budget admits more files than
+  before. The figure is a snapshot, not a peak. Set the budget with margin.
 - **Breaking:** The default ship mode of `DuckDbEngine` is
   `ShipMode::Rebuild`. Set `ship_mode = "generations"` (or call
   `ship_every`) to ship generations. `ship_every_secs` needs
@@ -45,7 +51,7 @@
 - **Breaking:** The default file name is `{bucket}/{tenant}.duckdb` (or
   `{bucket}/slot-{slot}.duckdb`). A fleet with no `path` does not find its
   old `.db` files. Set `path` to keep them.
-- **Breaking:** `DuckDbEngine::new` reads the resident bytes from
+- **Breaking:** `DuckDbEngine::new` reads the resident ceiling from
   `memory_limit`. `validate` needs `resident_bytes` when
   `engine.memory_limit` is not a size above 0. `ship_every_secs` is 1 to
   86400.

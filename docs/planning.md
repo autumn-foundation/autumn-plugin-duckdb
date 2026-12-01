@@ -212,7 +212,7 @@ Autumn 0.11 gives fleet seams: `FleetEngine`, `FleetLifecycle`, `resolve` and `r
 10. `FleetDuckDb` maps `FleetError` to `DuckDbError` and keeps the status.
 11. `FleetDuckDb::for_key` for jobs.
 12. Low defaults for each file: one thread and 256 MiB.
-13. `resident_bytes` comes from `memory_limit`.
+13. `resident_bytes` is a ceiling from `memory_limit`. Section 11 adds the measured figure.
 14. The fleet memory budget closes the oldest idle file.
 15. A DuckDB fleet with its own ownership, with no SQLite fleet.
 
@@ -232,7 +232,7 @@ Autumn 0.11 gives fleet seams: `FleetEngine`, `FleetLifecycle`, `resolve` and `r
 | A missing file stays empty. | A new file runs the rebuild hooks. A failed hook deletes the file, so the next open tries again. |
 | A rebuild lowers the epoch stamp. | The rebuild reads the old stamp and writes it again. |
 | Many open files use all memory. | One thread and 256 MiB for each file. The fleet budget closes idle files. |
-| The resident count does not match the DuckDB limit. | The engine reads it from `memory_limit`. |
+| The resident count does not match the DuckDB limit. | The ceiling comes from `memory_limit`. Section 11 counts the measured figure. |
 | A non-owner gets a 500. | `DuckDbError::Fleet` keeps the Autumn status: 421 stays 421. |
 | A fleet error shows a DuckDB message. | The engine puts the error class only in a fleet error. |
 
@@ -287,7 +287,7 @@ Autumn 0.11 gives fleet seams: `FleetEngine`, `FleetLifecycle`, `resolve` and `r
 - The tasks of one key run in order. A late open never follows a delete.
 - A build uses a staging file. A failed build keeps the old file.
 - `instance_defaults()`: `threads = 1`, `memory_limit = "256MiB"`, `max_connections = 4`.
-- `resident_bytes` is `memory_limit` in bytes. The `resident_bytes` key overrides it.
+- The ceiling is `memory_limit` in bytes. The `resident_bytes` key overrides it. Section 11 counts the measured figure.
 - `FleetDuckDb::for_key` returns `DuckDbError`. `DuckDbError::Fleet` holds the `FleetError`.
 
 ### TDD plan
@@ -508,3 +508,60 @@ The fleet plugin never installed replication. `ship_every_secs` did nothing. A t
 - The plugin uses the app clock and wires the restore check, as core does.
 - Shutdown does not join the loop thread: a stuck upload must not hold it.
 - Known limits: no shared-bucket check, and one fleet for each control database.
+
+## 11. Measured resident bytes (issue 11)
+
+The fleet budget counted a fixed guess. A lab measured 16 MB for each file against 64 MB counted.
+
+### Brainstorming
+
+1. Run `duckdb_memory()` in `resident_bytes`. Rejected: the seam forbids blocking.
+2. Cache the figure in `DuckDb`. Refresh it after each call.
+3. Refresh it at the open and after `exclusive`.
+4. Read the process RSS. Rejected: it is not per file.
+5. Keep the key `resident_bytes` as a ceiling for the figure.
+6. Document the count as a ceiling only. Rejected: the budget stays a count of files.
+7. Add a floor key. Rejected: no use case.
+
+### Reverse brainstorming
+
+| How to make it fail | Countermeasure |
+|---------------------|----------------|
+| The figure is not set yet, so the budget counts zero. | Before the first read, count the ceiling. |
+| The read fails, for example on a closed pool. | Keep the last figure. A failed read never lowers it. |
+| The read blocks the fleet lock. | `resident_bytes` reads an atomic only. |
+| The read slows each call. | One small query after the lease ends. Errors are ignored. |
+| The figure exceeds the ceiling. | The count is the smaller of the two. |
+| The read breaks the call result or the interrupt. | It runs after the call ends. It ignores its error. |
+| An idle file counts near zero, so the budget never closes it. | Accepted. `max_open` still limits the files. A floor key is future work. |
+
+### Six thinking hats
+
+**White hat.** `resident_bytes` runs with the fleet lock held. It must not block.
+`SELECT sum(memory_usage_bytes) FROM duckdb_memory()` gives the buffer manager use.
+
+**Red hat.** An operator must trust the budget. A wrong budget either wastes memory or closes hot files.
+
+**Black hat.** The figure leaves out the idle process and the thread stacks. RSS stays higher.
+The figure is a snapshot after a call, not a peak. It can lag one call.
+
+**Yellow hat.** The budget now follows real use. The key `resident_bytes` still works as a ceiling.
+
+**Green hat.** `memory::counted` is a pure function. `DuckDb` keeps the cache.
+
+**Blue hat.** Contract first (`memory`, `fleet`). Red tests next. Green code last. Then review.
+
+### Decisions
+
+- The count of one file is the smaller of the measured figure and the ceiling.
+- The ceiling is `resident_bytes`. The default is `memory_limit` in bytes.
+- With no figure yet, the count is the ceiling.
+- `DuckDb` refreshes the figure after each call, after `exclusive` and at the open.
+- The refresh uses the root connection, after the call frees its permit. A failed refresh keeps the old figure.
+
+### TDD plan
+
+1. `memory::counted`: no figure, a figure below, equal to and above the ceiling.
+2. `DuckDb`: the figure is known at the open. It follows the data, `exclusive` and a timed-out call. A closed handle keeps it.
+3. `DuckDbEngine`: the count follows the data and stays under the ceiling.
+4. Fleet: the budget counts the measured figure, not `memory_limit`.
