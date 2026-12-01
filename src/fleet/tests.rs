@@ -502,6 +502,13 @@ fn an_explicit_config_with_no_path_gets_the_duckdb_name() {
             DuckDbFleetPlugin::resolve(&FleetSource::Explicit(Box::new(config))).unwrap();
         assert_eq!(resolved.fleet.path.as_deref(), Some(want));
     }
+    let mut bare = DuckDbFleetConfig::new(fleet_config(Path::new("data")));
+    bare.fleet.path = None;
+    let resolved = DuckDbFleetPlugin::resolve(&FleetSource::Explicit(Box::new(bare))).unwrap();
+    let engine = Source::default().engine(resolved.engine.clone());
+    let fleet = DatabaseFleet::with_engine(&resolved.fleet, engine).unwrap();
+    let path = fleet.path_of(&fleet.key_for("acme").unwrap());
+    assert_eq!(path.extension().and_then(|e| e.to_str()), Some("duckdb"));
     let mut own = DuckDbFleetConfig::new(fleet_config(Path::new("data")));
     own.fleet.path = Some("{tenant}.db".to_owned());
     let resolved = DuckDbFleetPlugin::resolve(&FleetSource::Explicit(Box::new(own))).unwrap();

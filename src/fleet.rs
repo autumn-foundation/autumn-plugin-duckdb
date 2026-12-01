@@ -1310,7 +1310,7 @@ impl DuckDbFleetPlugin {
 
     /// Uses `config` and reads no files or variables.
     ///
-    /// With no `fleet.path`, the path is the DuckDB default of [`DuckDbFleetConfig::new`].
+    /// With no `fleet.path`, the path is `{bucket}/{tenant}.duckdb`. Slot mode uses `{bucket}/slot-{slot}.duckdb`.
     pub fn config(mut self, config: DuckDbFleetConfig) -> Self {
         self.source = FleetSource::Explicit(Box::new(config));
         self
