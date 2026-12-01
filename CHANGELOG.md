@@ -26,6 +26,11 @@
 - `DuckDbEngine::rebuild_timeout`, and the `ship_mode` and
   `rebuild_timeout_secs` keys of `[duckdb_fleet]`.
 
+### Fixed
+
+- `DuckDbFleetPlugin::config` applies the `.duckdb` default when
+  `fleet.path` is `None`. It kept core's `.db` name before. Fixes #12.
+
 ### Changed
 
 - **Breaking:** A fleet file counts the memory that DuckDB holds, not its
