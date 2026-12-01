@@ -212,7 +212,7 @@ Autumn 0.11 gives fleet seams: `FleetEngine`, `FleetLifecycle`, `resolve` and `r
 10. `FleetDuckDb` maps `FleetError` to `DuckDbError` and keeps the status.
 11. `FleetDuckDb::for_key` for jobs.
 12. Low defaults for each file: one thread and 256 MiB.
-13. `resident_bytes` is a ceiling from `memory_limit`. Section 10 adds the measured figure.
+13. `resident_bytes` is a ceiling from `memory_limit`. Section 11 adds the measured figure.
 14. The fleet memory budget closes the oldest idle file.
 15. A DuckDB fleet with its own ownership, with no SQLite fleet.
 
@@ -232,7 +232,7 @@ Autumn 0.11 gives fleet seams: `FleetEngine`, `FleetLifecycle`, `resolve` and `r
 | A missing file stays empty. | A new file runs the rebuild hooks. A failed hook deletes the file, so the next open tries again. |
 | A rebuild lowers the epoch stamp. | The rebuild reads the old stamp and writes it again. |
 | Many open files use all memory. | One thread and 256 MiB for each file. The fleet budget closes idle files. |
-| The resident count does not match the DuckDB limit. | The ceiling comes from `memory_limit`. Section 10 counts the measured figure. |
+| The resident count does not match the DuckDB limit. | The ceiling comes from `memory_limit`. Section 11 counts the measured figure. |
 | A non-owner gets a 500. | `DuckDbError::Fleet` keeps the Autumn status: 421 stays 421. |
 | A fleet error shows a DuckDB message. | The engine puts the error class only in a fleet error. |
 
@@ -287,7 +287,7 @@ Autumn 0.11 gives fleet seams: `FleetEngine`, `FleetLifecycle`, `resolve` and `r
 - The tasks of one key run in order. A late open never follows a delete.
 - A build uses a staging file. A failed build keeps the old file.
 - `instance_defaults()`: `threads = 1`, `memory_limit = "256MiB"`, `max_connections = 4`.
-- The ceiling is `memory_limit` in bytes. The `resident_bytes` key overrides it. Section 10 counts the measured figure.
+- The ceiling is `memory_limit` in bytes. The `resident_bytes` key overrides it. Section 11 counts the measured figure.
 - `FleetDuckDb::for_key` returns `DuckDbError`. `DuckDbError::Fleet` holds the `FleetError`.
 
 ### TDD plan
@@ -457,7 +457,59 @@ One agent checked the fixes. It confirmed them and found smaller gaps. Each fix 
 - A mixed column is text. Core keeps the storage class of each value.
 - `-0.0` keeps its sign. Core gives `0.0`.
 
-## 10. Measured resident bytes (issue 11)
+## 10. Fleet replication (issue 10)
+
+The fleet plugin never installed replication. `ship_every_secs` did nothing. A takeover opened empty files.
+
+### Brainstorming
+
+1. Install replication in the plugin from `[duckdb_fleet.replica]`.
+2. Read `[replication]` when no replica table exists.
+3. Wait for a core installer (autumn#3768) and do nothing now.
+4. Add a `DuckDbFleetPlugin::replication(...)` builder.
+5. Fail the boot when ownership has no replica.
+6. Log one warning when ownership has no replica.
+7. Force `restore_missing` when replication is on.
+8. Register the `replication:fleet` indicator.
+9. Stop the loop at shutdown. The sweeper ships the last generation.
+10. Put the decision in a pure function.
+
+### Reverse brainstorming
+
+| How to make it fail | Countermeasure |
+|---------------------|----------------|
+| Install after the first open. | Install before ownership and before any open. |
+| Install twice. | A sidecar never installs. A second install is an error. |
+| Ship a rebuild-mode fleet and lose the point of the mode. | A replica with `ship_mode = "rebuild"` is a config error. A global `[replication]` is ignored. |
+| Restore a file on two hosts. | `restore_missing` is on only with ownership, or when the config sets it. |
+| Log a secret from the replica config. | Log no replica config. Log only `restore_missing`. |
+| Warn on each open. | Warn once, at boot. |
+| Leak the loop thread. | Stop and join the loop at shutdown. |
+
+### Six thinking hats
+
+- White: core 0.11 has `install_replication` and `FleetReplication`. `replication::build` needs a SQLite URL. `clock_arc` is private.
+- Red: a user lost 97,534 rows with no warning. The missing warning is the bug.
+- Black: core changes the API soon. Keep the glue in one function.
+- Yellow: one new config field. The `fleet` feature turns on `sqlite`.
+- Green: the plan is one pure `plan` function and one `install` function.
+- Blue: red tests, green code, refactor, review.
+
+### Decisions
+
+- `DuckDbFleetConfig::replica` holds the `[duckdb_fleet.replica]` table. It has the keys of `[replication]`. `enabled` is true when not set.
+- With no replica table, an enabled `[replication]` is the replica.
+- `fleet` turns on the `sqlite` feature of `autumn-web`: core replication needs it.
+- `restore_missing` is on with ownership, or when the fleet key is on.
+- Tombstones need the control pool. Without it, the plugin logs a warning.
+- Ownership, generations mode and no replica: one warning at boot.
+- A sidecar never installs replication. Its primary does.
+- The fleet table decides. `enabled = false` turns the replica off, also with an app `[replication]`.
+- The plugin uses the app clock and wires the restore check, as core does.
+- Shutdown does not join the loop thread: a stuck upload must not hold it.
+- Known limits: no shared-bucket check, and one fleet for each control database.
+
+## 11. Measured resident bytes (issue 11)
 
 The fleet budget counted a fixed guess. A lab measured 16 MB for each file against 64 MB counted.
 

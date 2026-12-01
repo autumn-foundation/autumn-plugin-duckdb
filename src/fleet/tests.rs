@@ -4,9 +4,11 @@ use std::collections::HashMap;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use autumn_web::config::ReplicationConfig;
 use autumn_web::config::{DatabaseConfig, DatabaseFleetConfig};
 use autumn_web::db::fleet::SqliteEngine;
 use autumn_web::db::fleet_ownership::{SlotOwnershipStore, SqlSlotOwnership};
+use autumn_web::db::fleet_replication::FLEET_REPLICATION_INDICATOR;
 use autumn_web::db::fleet_replication::FleetReplication;
 use autumn_web::db::fleet_tombstones::FleetTombstones;
 use autumn_web::db::{RuntimeConnection, create_pool};
@@ -1551,6 +1553,24 @@ fn the_readme_config_is_valid() {
     assert!(matches!(config.engine().ship_mode(), ShipMode::Rebuild));
 }
 
+#[test]
+fn the_readme_replica_config_is_valid() {
+    let readme = include_str!("../../README.md");
+    let marker = readme.find("path = \"/mnt/replicas\"").unwrap();
+    let start = readme[..marker].rfind("```toml\n").unwrap() + "```toml\n".len();
+    let end = marker + readme[marker..].find("```").unwrap();
+    let mut file: toml::Table = readme[start..end].parse().unwrap();
+    let Some(toml::Value::Table(section)) = file.remove("duckdb_fleet") else {
+        panic!("[duckdb_fleet] is not a table");
+    };
+    let config = DuckDbFleetConfig::from_table("duckdb_fleet", section).unwrap();
+    assert!(config.replica.is_some());
+    assert!(matches!(
+        config.engine().ship_mode(),
+        ShipMode::Generations { .. }
+    ));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fleet_with_ownership_claims_and_releases_its_slots() {
     let scratch = tempfile::tempdir().unwrap();
@@ -1571,4 +1591,367 @@ async fn a_fleet_with_ownership_claims_and_releases_its_slots() {
     runtime.shutdown().await;
     // The fleet claimed its slots, so it releases them at shutdown.
     assert_eq!(ownership.epoch_for(slot), None);
+}
+
+/// The text of a fleet section with a replica and ownership.
+fn replica_text(scratch: &Path, ownership: Option<&str>, extra: &str) -> String {
+    let owner = ownership.map_or_else(String::new, |owner| {
+        format!("[ownership]\nowner = \"{owner}\"\n")
+    });
+    format!(
+        "mode = \"tenant\"\nroot = \"{root}\"\ncreate_on_demand = true\n{extra}\n{owner}\n\
+         [replica]\npath = \"{replicas}\"\n",
+        root = scratch.join("fleet").display(),
+        replicas = scratch.join("replicas").display(),
+    )
+}
+
+const GENERATIONS: &str = "ship_mode = \"generations\"\nship_every_secs = 3600";
+
+fn replicated(scratch: &Path, owner: &str, root: &str) -> DuckDbFleetConfig {
+    let text = replica_text(scratch, Some(owner), GENERATIONS);
+    let mut config = DuckDbFleetConfig::from_table("duckdb_fleet", table(&text)).unwrap();
+    config.fleet.root = scratch.join(root).display().to_string();
+    config
+}
+
+#[test]
+fn a_replica_table_is_read() {
+    let scratch = tempfile::tempdir().unwrap();
+    let text = replica_text(scratch.path(), None, GENERATIONS);
+    let config = DuckDbFleetConfig::from_table("duckdb_fleet", table(&text)).unwrap();
+    let replica = config.replica.unwrap();
+    assert!(replica.enabled);
+    assert!(replica.path.unwrap().ends_with("replicas"));
+    let plain = DuckDbFleetConfig::new(fleet_config(scratch.path()));
+    assert!(plain.replica.is_none());
+}
+
+#[test]
+fn a_replica_needs_generations_mode() {
+    let scratch = tempfile::tempdir().unwrap();
+    let text = replica_text(scratch.path(), None, "");
+    let err = DuckDbFleetConfig::from_table("duckdb_fleet", table(&text)).unwrap_err();
+    assert!(err.to_string().contains("replica"), "{err}");
+    assert!(err.to_string().contains("generations"), "{err}");
+}
+
+#[test]
+fn a_replica_without_a_destination_is_refused() {
+    let text = format!("mode = \"tenant\"\nroot = \"r\"\n{GENERATIONS}\n[replica]\nrpo_secs = 5\n");
+    let err = DuckDbFleetConfig::from_table("duckdb_fleet", table(&text)).unwrap_err();
+    assert!(err.to_string().contains("is not valid"), "{err}");
+}
+
+#[test]
+fn a_replica_must_be_a_table() {
+    let text = format!("mode = \"tenant\"\nroot = \"r\"\n{GENERATIONS}\nreplica = 1\n");
+    let err = DuckDbFleetConfig::from_table("duckdb_fleet", table(&text)).unwrap_err();
+    assert!(err.to_string().contains("must be a table"), "{err}");
+}
+
+fn app_replication(path: &str) -> ReplicationConfig {
+    ReplicationConfig {
+        enabled: true,
+        path: Some(path.to_owned()),
+        ..ReplicationConfig::default()
+    }
+}
+
+#[test]
+fn the_replica_plan_follows_the_config() {
+    let mut config = DuckDbFleetConfig::new(fleet_config(Path::new("r")));
+    let app = app_replication("app-replicas");
+    // Rebuild mode: nothing ships.
+    assert!(matches!(
+        replica_plan(&config, Some(&app)),
+        ReplicaPlan::None
+    ));
+    config.ship_every = Some(Duration::from_mins(1));
+    // The app section is the replica.
+    let ReplicaPlan::Install(found) = replica_plan(&config, Some(&app)) else {
+        panic!("the app section must be the replica");
+    };
+    assert_eq!(found.path.as_deref(), Some("app-replicas"));
+    // The fleet table wins.
+    config.replica = Some(app_replication("fleet-replicas"));
+    let ReplicaPlan::Install(found) = replica_plan(&config, Some(&app)) else {
+        panic!("the fleet table must be the replica");
+    };
+    assert_eq!(found.path.as_deref(), Some("fleet-replicas"));
+    // A disabled fleet table opts out of the app section.
+    config.replica = Some(ReplicationConfig {
+        enabled: false,
+        ..app_replication("fleet-replicas")
+    });
+    assert!(matches!(
+        replica_plan(&config, Some(&app)),
+        ReplicaPlan::None
+    ));
+    // A disabled app section is no replica.
+    config.replica = None;
+    let off = ReplicationConfig::default();
+    assert!(matches!(
+        replica_plan(&config, Some(&off)),
+        ReplicaPlan::None
+    ));
+    assert!(matches!(replica_plan(&config, None), ReplicaPlan::None));
+    // Ownership with no replica needs the warning.
+    config.fleet.ownership = Some(
+        DuckDbFleetConfig::from_table(
+            "duckdb_fleet",
+            table("mode = \"tenant\"\nroot = \"r\"\n[ownership]\nowner = \"host-a\""),
+        )
+        .unwrap()
+        .fleet
+        .ownership
+        .unwrap(),
+    );
+    assert!(matches!(
+        replica_plan(&config, None),
+        ReplicaPlan::WarnUnreplicated
+    ));
+    // Rebuild mode rebuilds from the source: no warning.
+    config.ship_every = None;
+    assert!(matches!(replica_plan(&config, None), ReplicaPlan::None));
+}
+
+/// Records the warnings of one thread.
+///
+/// The subscriber sees only the thread that sets it. Use `current_thread` tests.
+#[derive(Clone, Default)]
+struct Warnings(Arc<Mutex<Vec<String>>>);
+
+/// Reads the `message` field of an event.
+struct Message(String);
+
+impl tracing::field::Visit for Message {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.0 = format!("{value:?}");
+        }
+    }
+}
+
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        if *event.metadata().level() == tracing::Level::WARN {
+            let mut message = Message(String::new());
+            event.record(&mut message);
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(message.0);
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// The warnings of `start` with `config`. `pool` gives the control database.
+async fn warnings_of(config: &DuckDbFleetConfig, scratch: &Path, pool: bool) -> Vec<String> {
+    let warnings = Warnings::default();
+    let _guard = tracing::subscriber::set_default(warnings.clone());
+    let mut state = AppState::for_test();
+    if pool {
+        state = state.with_pool(control_pool(scratch));
+    }
+    let runtime = start(&state, config, config.engine(), None).await.unwrap();
+    runtime.shutdown().await;
+    warnings
+        .0
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ownership_without_a_replica_warns_once() {
+    let scratch = tempfile::tempdir().unwrap();
+    let text = format!(
+        "mode = \"tenant\"\nroot = \"{}\"\n{GENERATIONS}\n[ownership]\nowner = \"host-a\"\n",
+        scratch.path().join("fleet").display()
+    );
+    let config = DuckDbFleetConfig::from_table("duckdb_fleet", table(&text)).unwrap();
+    let found = warnings_of(&config, scratch.path(), true).await;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("ownership but no replica"), "{found:?}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_replica_with_ownership_does_not_warn() {
+    let scratch = tempfile::tempdir().unwrap();
+    let config = replicated(scratch.path(), "host-a", "fleet");
+    assert!(warnings_of(&config, scratch.path(), true).await.is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_replica_without_a_control_database_warns() {
+    let scratch = tempfile::tempdir().unwrap();
+    let text = replica_text(scratch.path(), None, GENERATIONS);
+    let config = DuckDbFleetConfig::from_table("duckdb_fleet", table(&text)).unwrap();
+    let found = warnings_of(&config, scratch.path(), false).await;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("no control database"), "{found:?}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn restore_missing_without_ownership_warns() {
+    let scratch = tempfile::tempdir().unwrap();
+    let text = replica_text(
+        scratch.path(),
+        None,
+        &format!("{GENERATIONS}\nrestore_missing = true"),
+    );
+    let config = DuckDbFleetConfig::from_table("duckdb_fleet", table(&text)).unwrap();
+    let found = warnings_of(&config, scratch.path(), true).await;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("no ownership"), "{found:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_replica_stops_the_start() {
+    let scratch = tempfile::tempdir().unwrap();
+    let state = AppState::for_test().with_pool(control_pool(scratch.path()));
+    // A prefix with `..` makes a key that is not valid.
+    let mut config = replicated(scratch.path(), "host-a", "fleet");
+    if let Some(replica) = config.replica.as_mut() {
+        replica.prefix = Some("../x".to_owned());
+    }
+    let err = start(&state, &config, config.engine(), None)
+        .await
+        .err()
+        .unwrap();
+    assert!(err.contains("replica prefix"), "{err}");
+    // An empty destination path builds no destination.
+    let mut config = replicated(scratch.path(), "host-a", "fleet");
+    if let Some(replica) = config.replica.as_mut() {
+        replica.path = Some(String::new());
+    }
+    assert!(start(&state, &config, config.engine(), None).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_install_is_refused() {
+    let scratch = tempfile::tempdir().unwrap();
+    let config = replicated(scratch.path(), "host-a", "fleet");
+    let state = AppState::for_test().with_pool(control_pool(scratch.path()));
+    let runtime = start(&state, &config, config.engine(), None).await.unwrap();
+    let replica = config.replica.clone().unwrap();
+    let err = install_replica(&state, &config, &runtime.fleet, replica)
+        .await
+        .err()
+        .unwrap();
+    assert!(err.contains("already replicates"), "{err}");
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_ships_the_last_write() {
+    let scratch = tempfile::tempdir().unwrap();
+    let first = replicated(scratch.path(), "host-a", "fleet-a");
+    let state = AppState::for_test().with_pool(control_pool(scratch.path()));
+    let runtime = start(&state, &first, first.engine(), None).await.unwrap();
+    let lease = FleetDuckDb::for_key(&state, "acme").await.unwrap();
+    lease
+        .query("CREATE TABLE people AS SELECT range AS n FROM range(10)")
+        .execute()
+        .await
+        .unwrap();
+    drop(lease);
+    // No `ship_now`: the shutdown flush ships the file.
+    runtime.shutdown().await;
+    let second = replicated(scratch.path(), "host-b", "fleet-b");
+    let state = AppState::for_test().with_pool(control_pool(scratch.path()));
+    let runtime = start(&state, &second, second.engine(), None).await.unwrap();
+    let lease = FleetDuckDb::for_key(&state, "acme").await.unwrap();
+    let rows = lease
+        .query("SELECT sum(n)::BIGINT AS total FROM people")
+        .fetch()
+        .await
+        .unwrap();
+    assert_eq!(rows[0].get("total"), Some(&crate::Value::Int(45)));
+    drop(lease);
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_fleet_health_has_the_replication_indicator() {
+    let scratch = tempfile::tempdir().unwrap();
+    let config = replicated(scratch.path(), "host-a", "fleet");
+    let state = AppState::for_test().with_pool(control_pool(scratch.path()));
+    let runtime = start(&state, &config, config.engine(), None).await.unwrap();
+    assert!(runtime.fleet.replication().is_some());
+    assert!(
+        state
+            .health_indicator_registry()
+            .contains(FLEET_REPLICATION_INDICATOR)
+    );
+    runtime.shutdown().await;
+    // A fleet with no replica has no indicator.
+    let plain = DuckDbFleetConfig::new(fleet_config(&scratch.path().join("plain")));
+    let state = AppState::for_test();
+    let runtime = start(&state, &plain, plain.engine(), None).await.unwrap();
+    assert!(runtime.fleet.replication().is_none());
+    assert!(
+        !state
+            .health_indicator_registry()
+            .contains(FLEET_REPLICATION_INDICATOR)
+    );
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_takeover_on_an_empty_root_reads_every_row() {
+    let scratch = tempfile::tempdir().unwrap();
+    let first = replicated(scratch.path(), "host-a", "fleet-a");
+    let state = AppState::for_test().with_pool(control_pool(scratch.path()));
+    let runtime = start(&state, &first, first.engine(), None).await.unwrap();
+    let tenants = ["acme", "globex", "initech"];
+    for tenant in tenants {
+        let lease = FleetDuckDb::for_key(&state, tenant).await.unwrap();
+        lease
+            .query("CREATE TABLE people AS SELECT range AS n FROM range(1000)")
+            .execute()
+            .await
+            .unwrap();
+        runtime.fleet.ship_now(lease.0.key()).await.unwrap();
+    }
+    // The first host goes away. Its files stay on its own volume.
+    assert!(
+        scratch
+            .path()
+            .join("replicas")
+            .read_dir()
+            .unwrap()
+            .next()
+            .is_some()
+    );
+    runtime.shutdown().await;
+    let second = replicated(scratch.path(), "host-b", "fleet-b");
+    assert!(!scratch.path().join("fleet-b").exists());
+    let state = AppState::for_test().with_pool(control_pool(scratch.path()));
+    let runtime = start(&state, &second, second.engine(), None).await.unwrap();
+    for tenant in tenants {
+        let lease = FleetDuckDb::for_key(&state, tenant).await.unwrap();
+        let rows = lease
+            .query("SELECT sum(n)::BIGINT AS total FROM people")
+            .fetch()
+            .await
+            .unwrap();
+        assert_eq!(
+            rows[0].get("total"),
+            Some(&crate::Value::Int(499_500)),
+            "{tenant}"
+        );
+    }
+    runtime.shutdown().await;
 }
