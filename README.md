@@ -183,7 +183,7 @@ The error text and the debug text show the DuckDB error class only, for example 
 
 ## Fleets
 
-The `fleet` feature gives each tenant (or each slot) its own DuckDB file. Autumn core runs the fleet: keys, paths, opens, idle closes, the memory budget, slot ownership and fencing. The plugin gives the DuckDB engine and the `FleetDuckDb` extractor. The fleet needs an Autumn database backend: turn on the `postgres` or the `sqlite` feature of `autumn-web`. A sidecar of the SQLite fleet needs the `sqlite` feature.
+The `fleet` feature gives each tenant (or each slot) its own DuckDB file. Autumn core runs the fleet: keys, paths, opens, idle closes, the memory budget, slot ownership and fencing. The plugin gives the DuckDB engine and the `FleetDuckDb` extractor. The `fleet` feature turns on the `sqlite` feature of `autumn-web`, because core replication needs it.
 
 ```toml
 [dependencies]
@@ -272,11 +272,39 @@ max_connections = 4                  # the fleet default
 
 `AUTUMN_DUCKDB_FLEET__ROOT` and `AUTUMN_DUCKDB_FLEET__OWNERSHIP__OWNER` set `root` and `ownership.owner`.
 
+### Replication
+
+`ship_mode = "generations"` ships each file to a replica. The plugin installs replication at startup, before the first open. Set the replica in `[duckdb_fleet.replica]`. It has the keys of `[replication]`. With no table, the plugin uses an enabled `[replication]` section. A table with `enabled = false` turns the replica off.
+
+```toml
+[duckdb_fleet]
+mode = "tenant"
+root = "data/analytics"
+ship_mode = "generations"
+ship_every_secs = 30
+
+[duckdb_fleet.replica]
+path = "/mnt/replicas"               # or a [duckdb_fleet.replica.s3] table
+```
+
+- A fleet with ownership restores a missing file from the replica. A takeover on an empty volume reads each file at its newest generation.
+- Without a replica, a takeover opens empty files. With ownership and `ship_mode = "generations"`, the plugin logs one warning at startup.
+- The health check has the `replication:fleet` indicator.
+- The plugin stores replica objects under `<prefix>/<profile>/duckdb/`. A SQLite fleet can share the destination.
+- An enabled `[replication]` section also makes Autumn replicate its SQLite control database. Use `[duckdb_fleet.replica]` with a non-SQLite app.
+- Ownership turns on `restore_missing`. Set `restore_missing = true` to restore with no ownership. Then the plugin logs a warning: nothing fences the old owner.
+- Without a control database, a failed purge of a deleted replica is not retried. The plugin logs a warning.
+- Use one fleet for each control database. The tombstone table has no fleet column.
+- The plugin does not check a replica bucket against `[storage.s3]`. Use another bucket.
+- A sidecar does not install replication. Its primary does.
+- Shutdown closes each file, ships its last generation and stops the loop.
+- `ship_mode = "rebuild"` ignores all replica settings.
+
 ### Behavior
 
 - The extractor opens the file of the request tenant. It gives `400` with no tenant and `421` when another host owns the slot. `FleetDuckDb::for_key(&state, tenant)` opens a file in a job. Its error is `DuckDbError::Fleet`, with the same status.
 - Each file has the table `autumn_fleet.identity`. It holds the tenant key and the ownership epoch. A file of another key, or of a newer epoch, does not open.
-- Rebuild mode is the default. The file holds derived data: the rebuild hooks make it again from the tenant source. A restore runs the hooks on a new file. `ship_mode = "generations"` ships the file to the Autumn replica.
+- Rebuild mode is the default. The file holds derived data: the rebuild hooks make it again from the tenant source. A restore runs the hooks on a new file. `ship_mode = "generations"` ships the file to the replica. See Replication.
 - The engine builds a new file in a staging file. It puts the file at its path only after the hooks succeed. A failed build keeps the old file.
 - Each file counts its `memory_limit` against `max_resident_bytes`. Above the budget, the fleet closes the oldest idle file.
 - A snapshot waits for the calls of the file, runs `CHECKPOINT` and copies the file.
@@ -286,7 +314,7 @@ max_connections = 4                  # the fleet default
 
 ## A Parquet fleet lake
 
-The `lake` feature gives `ParquetLakeSink`, a sink for the Autumn `LakeSink` seam. It turns the replicas of a SQLite fleet into a Parquet lake. DuckDB queries the lake. The feature turns on `fleet`, `parquet` and the `sqlite` feature of `autumn-web`.
+The `lake` feature gives `ParquetLakeSink`, a sink for the Autumn `LakeSink` seam. It turns the replicas of a SQLite fleet into a Parquet lake. DuckDB queries the lake. The feature turns on `fleet` and `parquet`.
 
 ```toml
 [dependencies]
