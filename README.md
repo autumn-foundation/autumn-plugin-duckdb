@@ -14,7 +14,7 @@ An [Autumn](https://github.com/autumn-foundation/autumn) plugin for [DuckDB](htt
 
 ```toml
 [dependencies]
-autumn-plugin-duckdb = "0.4"
+autumn-plugin-duckdb = "0.5"
 ```
 
 ```rust,no_run
@@ -187,7 +187,7 @@ The `fleet` feature gives each tenant (or each slot) its own DuckDB file. Autumn
 
 ```toml
 [dependencies]
-autumn-plugin-duckdb = { version = "0.4", features = ["fleet"] }
+autumn-plugin-duckdb = { version = "0.5", features = ["fleet"] }
 ```
 
 ### A sidecar of the SQLite fleet
@@ -318,7 +318,7 @@ The `lake` feature gives `ParquetLakeSink`, a sink for the Autumn `LakeSink` sea
 
 ```toml
 [dependencies]
-autumn-plugin-duckdb = { version = "0.4", features = ["lake"] }
+autumn-plugin-duckdb = { version = "0.5", features = ["lake"] }
 ```
 
 ```rust,no_run

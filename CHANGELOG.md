@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.5.0] - 2026-12-01
+
 ### Added
 
 - Feature `lake`: `ParquetLakeSink`, a sink for the Autumn `LakeSink` seam.
@@ -79,6 +81,8 @@
   0.10 and Rust 1.97. Apps on `autumn-web` 0.9 stay on 0.2.0.
 
 ## Unreleased
+
+## [0.5.0] - 2026-12-01
 
 ## 0.2.0 — 2026-10-31
 
