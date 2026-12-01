@@ -40,6 +40,8 @@
 - **Breaking:** The default file name is `{bucket}/{tenant}.duckdb` (or
   `{bucket}/slot-{slot}.duckdb`). A fleet with no `path` does not find its
   old `.db` files. Set `path` to keep them.
+  `DuckDbFleetPlugin::config` applies the same default when `fleet.path` is
+  `None`.
 - **Breaking:** `DuckDbEngine::new` reads the resident bytes from
   `memory_limit`. `validate` needs `resident_bytes` when
   `engine.memory_limit` is not a size above 0. `ship_every_secs` is 1 to
