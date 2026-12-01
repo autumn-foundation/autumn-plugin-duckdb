@@ -1342,7 +1342,18 @@ async fn a_restore_of_the_primary_rebuilds_the_sidecar() {
     pair.source.put("acme", &["new"]);
     assert!(pair.primary.restore_latest(&primary_key).await.is_err());
     assert!(eventually(|| !path.exists()).await);
-    let lease = FleetDuckDb::for_key(&pair.state, "acme").await.unwrap();
+    // The delete task can still hold the key (410) after the file is gone. Wait for it to end.
+    let mut lease = FleetDuckDb::for_key(&pair.state, "acme").await;
+    for _ in 0..1000 {
+        match &lease {
+            Err(DuckDbError::Fleet(failure)) if failure.status() == http::StatusCode::GONE => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                lease = FleetDuckDb::for_key(&pair.state, "acme").await;
+            }
+            _ => break,
+        }
+    }
+    let lease = lease.unwrap();
     assert_eq!(values(&lease).await, ["new"]);
     drop(lease);
     pair.duck.close_all().await;
