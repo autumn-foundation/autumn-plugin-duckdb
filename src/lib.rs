@@ -47,6 +47,8 @@
 //! - The plugin interrupts a timed-out query. Each call gets a new connection, so no session state leaks.
 //! - Logs, error text and debug text do not have SQL text, parameter values or DuckDB messages.
 
+#[cfg(feature = "lake")]
+mod catalog;
 mod client;
 pub mod config;
 mod decode;
@@ -54,6 +56,8 @@ mod error;
 #[cfg(feature = "fleet")]
 pub mod fleet;
 mod health;
+#[cfg(feature = "lake")]
+pub mod lake;
 #[cfg(feature = "fleet")]
 mod memory;
 mod metrics;

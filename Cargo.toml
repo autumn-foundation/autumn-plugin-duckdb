@@ -21,6 +21,8 @@ parquet = ["duckdb/parquet"]
 json = ["duckdb/json"]
 # A fleet of DuckDB files: one file for each tenant or slot.
 fleet = ["autumn-web/db"]
+# A Parquet fleet lake on the Autumn `LakeSink` seam. It needs the SQLite backend of Autumn.
+lake = ["fleet", "parquet", "autumn-web/sqlite", "dep:tempfile"]
 
 [dependencies]
 # No default features: the host app selects the Autumn features.
@@ -31,6 +33,7 @@ duckdb = { version = "~1.10505", default-features = false }
 http = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tempfile = { version = "3", optional = true }
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "sync", "time"] }
 toml = "1.1"
@@ -44,7 +47,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }
 
 [package.metadata.docs.rs]
 # `fleet` needs an Autumn database backend. The app selects it.
-features = ["bundled", "parquet", "json", "fleet", "autumn-web/sqlite"]
+features = ["bundled", "parquet", "json", "fleet", "lake"]
 
 [lints.rust]
 unsafe_code = "forbid"

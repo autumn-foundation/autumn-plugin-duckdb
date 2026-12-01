@@ -32,7 +32,7 @@ use crate::config::{AccessMode, DuckDbConfig};
 use crate::error::DuckDbError;
 use crate::metrics::{Metrics, Outcome};
 use crate::param::Param;
-use crate::pool::{self, Pool, Setup};
+use crate::pool::{self, Keep, Pool, Setup};
 use crate::statement;
 use crate::value::{Row, Value, shape_of};
 
@@ -234,15 +234,25 @@ impl DuckDb {
         setups: Vec<Setup>,
         metrics: Arc<Metrics>,
     ) -> Result<Self, DuckDbError> {
+        tokio::task::spawn_blocking(move || Self::open_blocking(config, &setups, metrics, None))
+            .await
+            .map_err(|_| DuckDbError::TaskFailed)?
+    }
+
+    /// Opens the database on the calling thread. It blocks.
+    ///
+    /// The pool keeps `keep` until the last clone and the last call end.
+    pub(crate) fn open_blocking(
+        config: DuckDbConfig,
+        setups: &[Setup],
+        metrics: Arc<Metrics>,
+        keep: Option<Keep>,
+    ) -> Result<Self, DuckDbError> {
         config.validate()?;
-        let (root, config) = tokio::task::spawn_blocking(move || {
-            pool::open(&config, &setups).map(|root| (root, config))
-        })
-        .await
-        .map_err(|_| DuckDbError::TaskFailed)??;
+        let root = pool::open(&config, setups)?;
         Ok(Self {
             inner: Arc::new(Inner {
-                pool: Pool::new(root, config.max_connections),
+                pool: Pool::new(root, config.max_connections, keep),
                 config,
                 metrics,
                 shutting_down: AtomicBool::new(false),
