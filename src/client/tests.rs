@@ -840,3 +840,92 @@ async fn a_real_write_conflict_is_retryable() {
     assert!(err.is_retryable());
     assert_eq!(err.status(), http::StatusCode::SERVICE_UNAVAILABLE);
 }
+
+// ── Memory figure (feature `fleet`) ─────────────────────────────────────────
+
+#[cfg(feature = "fleet")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_memory_figure_is_set_at_open() {
+    let db = DuckDb::open(DuckDbConfig::default()).await.unwrap();
+    assert!(db.memory_used().is_some());
+}
+
+#[cfg(feature = "fleet")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_memory_figure_follows_the_data() {
+    let db = DuckDb::open(DuckDbConfig::default()).await.unwrap();
+    let before = db.memory_used().unwrap();
+    db.query("CREATE TABLE big AS SELECT range AS id FROM range(2000000)")
+        .execute()
+        .await
+        .unwrap();
+    let after = db.memory_used().unwrap();
+    assert!(after >= before + 4 * 1024 * 1024, "{before} -> {after}");
+    db.query("DROP TABLE big").execute().await.unwrap();
+    assert!(db.memory_used().unwrap() < after);
+}
+
+#[cfg(feature = "fleet")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_call_keeps_the_figure() {
+    let db = DuckDb::open(DuckDbConfig::default()).await.unwrap();
+    db.query("CREATE TABLE big AS SELECT range AS id FROM range(2000000)")
+        .execute()
+        .await
+        .unwrap();
+    db.query("SELECT * FROM missing")
+        .execute()
+        .await
+        .unwrap_err();
+    assert!(db.memory_used().unwrap() >= 4 * 1024 * 1024);
+}
+
+#[cfg(feature = "fleet")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_handle_keeps_its_last_figure() {
+    let db = DuckDb::open(DuckDbConfig::default()).await.unwrap();
+    db.query("CREATE TABLE big AS SELECT random() AS x FROM range(2000000)")
+        .execute()
+        .await
+        .unwrap();
+    let last = db.memory_used().unwrap();
+    assert!(last >= 4 * 1024 * 1024);
+    db.close_now();
+    assert!(matches!(
+        db.query("SELECT 1").execute().await,
+        Err(DuckDbError::ShuttingDown)
+    ));
+    assert_eq!(db.memory_used(), Some(last));
+}
+
+#[cfg(feature = "fleet")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_exclusive_path_refreshes_the_figure() {
+    let db = DuckDb::open(DuckDbConfig::default()).await.unwrap();
+    let before = db.memory_used().unwrap();
+    db.exclusive(|root| {
+        root.execute_batch("CREATE TABLE big AS SELECT random() AS x FROM range(2000000)")?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(db.memory_used().unwrap() >= before + 4 * 1024 * 1024);
+}
+
+#[cfg(feature = "fleet")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timed_out_call_leaves_a_valid_figure() {
+    let db = DuckDb::open(DuckDbConfig::default()).await.unwrap();
+    let before = db.memory_used().unwrap();
+    let slow = db
+        .query("SELECT count(*) FROM range(100000) a, range(10000000) b")
+        .timeout(Duration::from_millis(100))
+        .fetch()
+        .await;
+    assert!(matches!(slow, Err(DuckDbError::Timeout { .. })));
+    db.query("SELECT 1").execute().await.unwrap();
+    assert!(
+        db.memory_used()
+            .is_some_and(|bytes| bytes < before + 64 * 1024 * 1024)
+    );
+}

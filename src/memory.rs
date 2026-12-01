@@ -1,6 +1,6 @@
 //! Parses DuckDB memory text, for example `256MiB`, into bytes.
 //!
-//! The fleet counts the memory of each open database. It reads the count from `memory_limit`.
+//! The fleet counts the memory of each open database. The ceiling comes from `memory_limit`.
 //!
 //! # Contract
 //!
@@ -11,6 +11,7 @@
 //! - The result is the number times the unit, rounded down. It is the DuckDB value.
 //! - Other text gives `None`: no unit, a sign, an exponent, a percent or `none`.
 //! - A product of 2^64 or more gives `None`. The product is an `f64`, as in DuckDB.
+//! - [`counted`] gives the smaller of the measured figure and the ceiling. With no figure, it gives the ceiling.
 
 /// Returns the bytes of DuckDB memory text, or `None` if the text is not valid.
 pub(crate) fn parse(text: &str) -> Option<u64> {
@@ -53,6 +54,13 @@ fn factor(unit: &str) -> Option<u64> {
         "tib" => KI.pow(4),
         _ => return None,
     })
+}
+
+/// The bytes that the fleet counts for one database: the measured figure, at most `ceiling`.
+///
+/// With no figure, it is `ceiling`.
+pub(crate) fn counted(measured: Option<u64>, ceiling: u64) -> u64 {
+    measured.map_or(ceiling, |figure| figure.min(ceiling))
 }
 
 #[cfg(test)]

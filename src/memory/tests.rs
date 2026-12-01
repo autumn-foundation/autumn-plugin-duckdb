@@ -154,3 +154,28 @@ proptest! {
         let _ = parse(&text);
     }
 }
+
+#[test]
+fn counted_is_the_ceiling_with_no_figure() {
+    assert_eq!(counted(None, 100), 100);
+}
+
+#[test]
+fn counted_is_the_figure_under_the_ceiling() {
+    assert_eq!(counted(Some(40), 100), 40);
+    assert_eq!(counted(Some(0), 100), 0);
+}
+
+#[test]
+fn counted_never_exceeds_the_ceiling() {
+    assert_eq!(counted(Some(100), 100), 100);
+    assert_eq!(counted(Some(101), 100), 100);
+    assert_eq!(counted(Some(u64::MAX), 100), 100);
+}
+
+proptest! {
+    #[test]
+    fn counted_is_the_smaller_value(figure in any::<u64>(), ceiling in any::<u64>()) {
+        prop_assert_eq!(counted(Some(figure), ceiling), figure.min(ceiling));
+    }
+}
