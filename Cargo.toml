@@ -46,7 +46,7 @@ tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }
 
 [package.metadata.docs.rs]
-# `fleet` needs an Autumn database backend. The app selects it.
+# `fleet` turns on the `sqlite` backend of Autumn.
 features = ["bundled", "parquet", "json", "fleet", "lake"]
 
 [lints.rust]

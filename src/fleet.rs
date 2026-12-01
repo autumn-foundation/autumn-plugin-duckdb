@@ -22,9 +22,11 @@
 //! - `snapshot` waits for all connections of the pool, runs `CHECKPOINT`, and copies the file.
 //!   A file with no write since the last snapshot gives the same bytes.
 //! - `remove` deletes the file and its `.wal` file.
-//! - Replication: with `ship_every` and a replica, startup installs core replication before the first open.
-//!   The replica is `[duckdb_fleet.replica]`, or an enabled `[replication]`. A fleet with ownership restores a missing file.
-//!   Ownership with `ship_every` and no replica logs one warning. A sidecar never installs replication.
+//! - With `ship_every` and a replica, startup installs core replication before the first open.
+//!   The replica is `[duckdb_fleet.replica]`. With no table, it is an enabled `[replication]`.
+//! - A fleet with ownership restores a missing file from the replica.
+//! - With ownership, `ship_every` and no replica, startup logs one warning.
+//! - A sidecar never installs replication. Its primary does.
 //! - The ship mode is [`ShipMode::Rebuild`]: the file holds derived data. `ship_every` selects
 //!   [`ShipMode::Generations`].
 //! - `resident_bytes` is the `memory_limit` in bytes. [`DuckDbEngine::resident_bytes`] overrides it.
@@ -52,6 +54,7 @@ use std::time::Duration;
 
 use autumn_web::app::AppBuilder;
 use autumn_web::config::{DatabaseFleetConfig, Env, ReplicationConfig};
+use autumn_web::db::DbState;
 use autumn_web::db::fleet::{DatabaseFleet, FleetDatabase, FleetError, FleetLifecycle};
 use autumn_web::db::fleet_engine::{FleetEngine, ShipMode};
 use autumn_web::db::fleet_ownership::{FleetOwnership, OWNERSHIP_INDICATOR, OwnerId, SlotRange};
@@ -1257,11 +1260,10 @@ struct FleetRuntime {
 /// The replication loop of a fleet.
 struct ReplicationTask {
     replication: Arc<FleetReplication>,
-    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for ReplicationTask {
-    /// A failed start must not leave the loop thread.
+    /// Stops the loop thread when a start fails. `stop` can run more than once.
     fn drop(&mut self) {
         self.replication.stop();
     }
@@ -1272,24 +1274,23 @@ impl Drop for ReplicationTask {
 enum ReplicaPlan {
     /// Install replication with this configuration.
     Install(Box<ReplicationConfig>),
-    /// A fleet with ownership ships generations and has no replica: a takeover starts empty.
+    /// The fleet has ownership and ships generations, but has no replica.
+    /// A takeover then starts empty.
     WarnUnreplicated,
     /// Nothing ships.
     None,
 }
 
-/// Chooses the replica: the fleet table, else the enabled `[replication]` section of the app.
+/// It chooses the replica. The fleet table decides when it exists, also with `enabled = false`.
+/// With no table, an enabled `[replication]` section of the app is the replica.
 ///
 /// Only the generations mode ships. In rebuild mode, the hooks make a new file.
 fn replica_plan(config: &DuckDbFleetConfig, app: Option<&ReplicationConfig>) -> ReplicaPlan {
     if config.ship_every.is_none() {
         return ReplicaPlan::None;
     }
-    let replica = config
-        .replica
-        .as_ref()
-        .filter(|replica| replica.enabled)
-        .or_else(|| app.filter(|replica| replica.enabled));
+    let replica = config.replica.as_ref().map_or(app, Some);
+    let replica = replica.filter(|replica| replica.enabled);
     match replica {
         Some(replica) => ReplicaPlan::Install(Box::new(replica.clone())),
         None if config.fleet.ownership.is_some() => ReplicaPlan::WarnUnreplicated,
@@ -1297,7 +1298,10 @@ fn replica_plan(config: &DuckDbFleetConfig, app: Option<&ReplicationConfig>) -> 
     }
 }
 
-/// The lag, in intervals of the RPO, at which the replication health turns down. It is the core value.
+/// The time that the shutdown waits after the final flush budget.
+const SHUTDOWN_SLACK: Duration = Duration::from_secs(5);
+
+/// The health turns down at this multiple of the RPO. Core uses the same value.
 const LAG_ALERT_MULTIPLIER: u32 = 3;
 
 /// Installs replication on `fleet` and starts its loop. Call it before the first open.
@@ -1312,7 +1316,7 @@ async fn install_replica(
         .await
         .map_err(|err| err.to_string())?
         .map_err(|err| err.to_string())?;
-    // A DuckDB fleet has its own prefix: a SQLite fleet can share the destination.
+    // A DuckDB fleet has its own prefix. So a SQLite fleet can share the destination.
     let root = format!(
         "{}/duckdb",
         root_prefix(replica.prefix.as_deref(), state.profile())
@@ -1330,19 +1334,32 @@ async fn install_replica(
     };
     // Ownership fences the old owner. Without it, a restore can split a database.
     let restore_missing = config.fleet.restore_missing || config.fleet.ownership.is_some();
-    let clock = Arc::new(autumn_web::time::SystemClock);
+    let clock = DbState::clock(state);
     let mut replication = FleetReplication::new(
         destination,
         settings,
         replica.rpo().saturating_mul(LAG_ALERT_MULTIPLIER),
         restore_missing,
-        clock.clone(),
+        Arc::clone(&clock),
     )
     .with_final_flush(Duration::from_secs(
         state.config_arc().server.shutdown_timeout_secs,
     ))
     .with_retention_after_delete(config.fleet.replica_retention_after_delete)
-    .with_ship_workers(config.fleet.replication_workers);
+    .with_ship_workers(config.fleet.replication_workers)
+    .with_restore_check(
+        replica.verify_interval(),
+        if state.capabilities().restore_check {
+            config.fleet.restore_check_sample
+        } else {
+            0
+        },
+    );
+    if config.fleet.restore_missing && config.fleet.ownership.is_none() {
+        tracing::warn!(
+            "restore_missing is on with no ownership: nothing fences the old owner, so two hosts can write one database"
+        );
+    }
     if let Some(control) = state.pool() {
         replication =
             replication.with_tombstones(Arc::new(FleetTombstones::new(control.clone(), clock)));
@@ -1362,14 +1379,15 @@ async fn install_replica(
     ) {
         tracing::warn!("{err}");
     }
-    let thread = replication
-        .spawn_loop()
-        .map_err(|err| format!("could not start the replication thread: {err}"))?;
+    let task = ReplicationTask { replication };
+    // The loop thread ends when `stop` runs. Nothing joins it: a stuck upload must not hold the shutdown.
+    drop(
+        task.replication
+            .spawn_loop()
+            .map_err(|err| format!("could not start the replication thread: {err}"))?,
+    );
     tracing::info!(restore_missing, "the DuckDB fleet replicates");
-    Ok(ReplicationTask {
-        replication,
-        thread: Some(thread),
-    })
+    Ok(task)
 }
 
 /// The ownership loop of a fleet, or the fence task of a sidecar.
@@ -1383,7 +1401,13 @@ struct OwnershipTask {
 impl FleetRuntime {
     async fn shutdown(self) {
         self.stop.cancel();
-        let _ = self.maintenance.await;
+        // The sweeper closes each file and ships its last generation. Bound the wait by the flush budget.
+        let wait = self.replication.as_ref().map_or(Duration::MAX, |task| {
+            task.replication
+                .final_flush()
+                .saturating_add(SHUTDOWN_SLACK)
+        });
+        let _ = tokio::time::timeout(wait, self.maintenance).await;
         if let Some(task) = self.ownership {
             task.stop.cancel();
             let _ = task.handle.await;
@@ -1391,12 +1415,8 @@ impl FleetRuntime {
                 tracing::info!("the DuckDB fleet released its slot ranges");
             }
         }
-        // The sweeper has closed the files and shipped their last generation.
-        if let Some(mut task) = self.replication {
+        if let Some(task) = self.replication {
             task.replication.stop();
-            if let Some(thread) = task.thread.take() {
-                let _ = tokio::task::spawn_blocking(move || thread.join()).await;
-            }
         }
     }
 }

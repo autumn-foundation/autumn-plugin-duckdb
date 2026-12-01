@@ -471,7 +471,7 @@ The fleet plugin never installed replication. `ship_every_secs` did nothing. A t
 6. Log one warning when ownership has no replica.
 7. Force `restore_missing` when replication is on.
 8. Register the `replication:fleet` indicator.
-9. Stop the loop and flush at shutdown.
+9. Stop the loop at shutdown. The sweeper ships the last generation.
 10. Put the decision in a pure function.
 
 ### Reverse brainstorming
@@ -480,18 +480,18 @@ The fleet plugin never installed replication. `ship_every_secs` did nothing. A t
 |---------------------|----------------|
 | Install after the first open. | Install before ownership and before any open. |
 | Install twice. | A sidecar never installs. A second install is an error. |
-| Ship a rebuild-mode fleet and lose the point of the mode. | A replica with `ship_mode = "rebuild"` is a config error. A global `[replication]` is skipped with a log line. |
+| Ship a rebuild-mode fleet and lose the point of the mode. | A replica with `ship_mode = "rebuild"` is a config error. A global `[replication]` is ignored. |
 | Restore a file on two hosts. | `restore_missing` is on only with ownership, or when the config sets it. |
-| Log a secret from the replica config. | Log the destination text of core. Never log the config. |
+| Log a secret from the replica config. | Log no replica config. Log only `restore_missing`. |
 | Warn on each open. | Warn once, at boot. |
 | Leak the loop thread. | Stop and join the loop at shutdown. |
 
 ### Six thinking hats
 
 - White: core 0.11 has `install_replication` and `FleetReplication`. `replication::build` needs a SQLite URL. `clock_arc` is private.
-- Red: the user lost 97,534 rows in silence. Silence is the bug.
+- Red: a user lost 97,534 rows with no warning. The missing warning is the bug.
 - Black: core changes the API soon. Keep the glue in one function.
-- Yellow: no new public API except one config field.
+- Yellow: one new config field. The `fleet` feature turns on `sqlite`.
 - Green: the plan is one pure `plan` function and one `install` function.
 - Blue: red tests, green code, refactor, review.
 
@@ -504,3 +504,7 @@ The fleet plugin never installed replication. `ship_every_secs` did nothing. A t
 - Tombstones need the control pool. Without it, the plugin logs a warning.
 - Ownership, generations mode and no replica: one warning at boot.
 - A sidecar never installs replication. Its primary does.
+- The fleet table decides. `enabled = false` turns the replica off, also with an app `[replication]`.
+- The plugin uses the app clock and wires the restore check, as core does.
+- Shutdown does not join the loop thread: a stuck upload must not hold it.
+- Known limits: no shared-bucket check, and one fleet for each control database.
