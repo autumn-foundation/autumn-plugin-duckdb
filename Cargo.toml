@@ -11,6 +11,10 @@ keywords = ["autumn", "duckdb", "sql", "analytics", "plugin"]
 categories = ["web-programming", "database"]
 exclude = [".github/", "docs/", "CLAUDE.md", "clippy.toml", "proptest-regressions/"]
 
+[workspace]
+# The xtask crate is the task runner. It is not published.
+members = [".", "xtask"]
+
 [features]
 default = ["bundled"]
 # Builds DuckDB from source. Without it, link a system `libduckdb`.
