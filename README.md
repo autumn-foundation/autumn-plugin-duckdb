@@ -14,7 +14,7 @@ An [Autumn](https://github.com/autumn-foundation/autumn) plugin for [DuckDB](htt
 
 ```toml
 [dependencies]
-autumn-plugin-duckdb = "0.5"
+autumn-plugin-duckdb = "0.6"
 ```
 
 ```rust,no_run
@@ -187,7 +187,7 @@ The `fleet` feature gives each tenant (or each slot) its own DuckDB file. Autumn
 
 ```toml
 [dependencies]
-autumn-plugin-duckdb = { version = "0.5", features = ["fleet"] }
+autumn-plugin-duckdb = { version = "0.6", features = ["fleet"] }
 ```
 
 ### A sidecar of the SQLite fleet
@@ -318,7 +318,7 @@ The `lake` feature gives `ParquetLakeSink`, a sink for the Autumn `LakeSink` sea
 
 ```toml
 [dependencies]
-autumn-plugin-duckdb = { version = "0.5", features = ["lake"] }
+autumn-plugin-duckdb = { version = "0.6", features = ["lake"] }
 ```
 
 ```rust,no_run
@@ -397,7 +397,7 @@ Types: SQLite types are dynamic. Parquet types are fixed. A column gets the type
 
 ## Compatibility
 
-- `autumn-web` 0.11.
+- `autumn-web` 0.12.
 - DuckDB 1.5 through the `duckdb` crate `~1.10505`. `duckdb-rs` puts each DuckDB release in a minor version, so an upgrade is a new minor version of this crate.
 - Rust 1.97 or later.
 

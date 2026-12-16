@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use autumn_web::config::ReplicationConfig;
 use autumn_web::config::{DatabaseConfig, DatabaseFleetConfig};
 use autumn_web::db::fleet::SqliteEngine;
-use autumn_web::db::fleet_ownership::{SlotOwnershipStore, SqlSlotOwnership};
+use autumn_web::db::fleet_ownership::{
+    FleetOwnership, OwnerId, SlotOwnershipStore, SlotRange, SqlSlotOwnership,
+};
 use autumn_web::db::fleet_replication::FLEET_REPLICATION_INDICATOR;
 use autumn_web::db::fleet_replication::FleetReplication;
 use autumn_web::db::fleet_tombstones::FleetTombstones;
@@ -179,13 +181,13 @@ async fn a_replicated_engine_passes_every_check() {
     let report = run_fleet_conformance("duckdb", &fixture, scratch.path()).await;
     assert!(report.passed(), "{}", report.to_text_report());
     for check in &report.checks {
-        assert_eq!(
-            check.status,
-            CheckStatus::Pass,
-            "{}: {}",
-            check.name,
-            check.message
-        );
+        // The engine ships generations, so the log replay check skips.
+        let expected = if check.name == "fleet-log-replay" {
+            CheckStatus::Skip
+        } else {
+            CheckStatus::Pass
+        };
+        assert_eq!(check.status, expected, "{}: {}", check.name, check.message);
     }
 }
 
@@ -1990,5 +1992,27 @@ async fn a_takeover_on_an_empty_root_reads_every_row() {
             "{tenant}"
         );
     }
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_named_fleet_joins_the_shared_slot_ownership() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut table = toml::Table::new();
+    table.insert("mode".to_owned(), "tenant".into());
+    table.insert(
+        "root".to_owned(),
+        scratch.path().join("fleet").display().to_string().into(),
+    );
+    let mut ownership = toml::Table::new();
+    ownership.insert("owner".to_owned(), "host-a".into());
+    table.insert("ownership".to_owned(), ownership.into());
+    let config = DuckDbFleetConfig::new(toml::Value::Table(table).try_into().unwrap());
+    let state = AppState::for_test().with_pool(control_pool(scratch.path()));
+    let runtime = start(&state, &config, config.engine(), None).await.unwrap();
+    assert_eq!(runtime.fleet.display_name(), FLEET_NAME);
+    let shared = autumn_web::fleet::shared_ownership(&state).expect("a shared ownership");
+    let own = runtime.fleet.ownership().expect("the fleet has ownership");
+    assert!(Arc::ptr_eq(&shared, own));
     runtime.shutdown().await;
 }
