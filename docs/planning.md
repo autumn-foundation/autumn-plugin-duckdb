@@ -196,7 +196,7 @@ Five review agents read the code after the build. Each agent had one angle. Each
 
 ## 8. Fleets: one DuckDB for each tenant
 
-Autumn 0.11 gives fleet seams: `FleetEngine`, `FleetLifecycle`, `resolve` and `resolve_key`. Autumn core does the keys, the paths, the eviction, the memory budget and the ownership. This crate gives the DuckDB engine. Autumn core gets nothing DuckDB-specific.
+Autumn 0.12 gives fleet seams: `FleetEngine`, `FleetLifecycle`, `resolve` and `resolve_key`. Autumn core does the keys, the paths, the eviction, the memory budget and the ownership. This crate gives the DuckDB engine. Autumn core gets nothing DuckDB-specific.
 
 ### Brainstorming
 
@@ -311,7 +311,7 @@ Four review agents read the fleet change. Each agent had one angle. Each fix got
 
 ## 9. A Parquet lake on the `LakeSink` seam
 
-Autumn 0.11 gives the `LakeSink` seam. Core lists the replicas, applies the tombstone rule, asks the sink `has`, restores each other member and calls `add`. The core lake is one SQLite file. This crate adds a Parquet lake that DuckDB queries.
+Autumn 0.12 gives the `LakeSink` seam. Core lists the replicas, applies the tombstone rule, asks the sink `has`, restores each other member and calls `add`. The core lake is one SQLite file. This crate adds a Parquet lake that DuckDB queries.
 
 ### Brainstorming
 
